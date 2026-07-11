@@ -27,14 +27,12 @@ def train_one_epoch(model, loader, criterion, optimizer, device):
         images = images.to(device)
         targets = targets.to(device)
 
-        # TODO(1): un pas d'entrainement complet
-        #   optimizer.zero_grad()
-        #   pred = model(images)
-        #   loss = criterion(pred, targets)
-        #   loss.backward()
-        #   torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)  # stabilise l'entrainement
-        #   optimizer.step()
-        raise NotImplementedError
+        optimizer.zero_grad()
+        pred = model(images)
+        loss = criterion(pred, targets)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)  # stabilise l'entrainement
+        optimizer.step()
 
         running += loss.item() * images.size(0)
     return running / len(loader.dataset)
@@ -47,8 +45,8 @@ def evaluate(model, loader, criterion, device):
     for images, targets in loader:
         images = images.to(device)
         targets = targets.to(device)
-        # TODO(2): pred = model(images) ; loss = criterion(pred, targets)
-        raise NotImplementedError
+        pred = model(images)
+        loss = criterion(pred, targets)
         running += loss.item() * images.size(0)
     return running / len(loader.dataset)
 

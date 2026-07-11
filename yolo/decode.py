@@ -61,15 +61,14 @@ def decode_predictions(pred, anchors=None):
     cell_j = cell_j.unsqueeze(0).unsqueeze(-1)
     cell_i = cell_i.unsqueeze(0).unsqueeze(-1)
 
-    # TODO(2): appliquer les formules ci-dessus.
-    bx = (torch.sigmoid(tx) + cell_j) / S 
-    by = (torch.sigmoid(tx) + cell_i) / S 
+    bx = (torch.sigmoid(tx) + cell_j) / S
+    by = (torch.sigmoid(ty) + cell_i) / S
     pw = anchors[:, 0]
-    ph = anchors[:, 1]  
-    bw = pw * torch.exp(tw) / S      
-    bh = ph * torch.exp(th) / S     
+    ph = anchors[:, 1]
+    bw = pw * torch.exp(tw) / S
+    bh = ph * torch.exp(th) / S
     boxes_xywh = torch.stack([bx, by, bw, bh], dim=-1)
 
-    confidence = torch.sigmoid(tobj).unsqueeze(-1) ; 
+    confidence = torch.sigmoid(tobj).unsqueeze(-1)
     class_probs = torch.sigmoid(tcls)
     return boxes_xywh, confidence, class_probs

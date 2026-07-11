@@ -38,17 +38,22 @@ class Backbone(nn.Module):
     def __init__(self):
         super().__init__()
         self.pool = nn.MaxPool2d(2, 2)
-        # TODO(1): definir self.b1..b5 = ConvBlock(...) (3->16->32->64->128->256)
-        #          et self.b6 = ConvBlock(256, 512)
-        raise NotImplementedError
+        self.b1 = ConvBlock(3, 16)
+        self.b2 = ConvBlock(16, 32)
+        self.b3 = ConvBlock(32, 64)
+        self.b4 = ConvBlock(64, 128)
+        self.b5 = ConvBlock(128, 256)
+        self.b6 = ConvBlock(256, 512)
 
     def forward(self, x):
-        # TODO(2): pool(b1..b4) amene a 26x26 ; puis :
-        #   fine = self.b5(x)          # (N, 256, 26, 26)
-        #   x = self.pool(fine)        # -> 13x13
-        #   coarse = self.b6(x)        # (N, 512, 13, 13)
-        #   return fine, coarse
-        raise NotImplementedError
+        x = self.pool(self.b1(x))   # 416 -> 208
+        x = self.pool(self.b2(x))   # 208 -> 104
+        x = self.pool(self.b3(x))   # 104 -> 52
+        x = self.pool(self.b4(x))   # 52  -> 26
+        fine = self.b5(x)           # (N, 256, 26, 26)
+        x = self.pool(fine)         # 26  -> 13
+        coarse = self.b6(x)         # (N, 512, 13, 13)
+        return fine, coarse
 
 
 class BackbonePretrained(nn.Module):
