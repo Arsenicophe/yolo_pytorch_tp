@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+data/dataset/
+model/checkpoints/
+prediction.jpg
+.DS_Store
