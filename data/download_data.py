@@ -120,8 +120,14 @@ COCO_NAMES = [
 COCO_TO_OURS = {name: name.replace(" ", "_") for name in COCO_NAMES}
 
 
-def make_from_coco(max_train=15000, max_val=3000, size=416, repo="detection-datasets/coco"):
+def make_from_coco(max_train=15000, max_val=3000, size=416,
+                   repo="detection-datasets/coco", workers=8):
+    import io
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
     from datasets import load_dataset
+    from datasets import Image as HFImage
 
     paths = _dirs()
 
@@ -129,30 +135,43 @@ def make_from_coco(max_train=15000, max_val=3000, size=416, repo="detection-data
         our_name = COCO_TO_OURS.get(COCO_NAMES[coco_cat])
         return CLASSES.index(our_name) if our_name in CLASSES else None
 
+    def decode_resize_save(raw, out_path):
+        img = Image.open(io.BytesIO(raw["bytes"])) if raw["bytes"] else Image.open(raw["path"])
+        img.convert("RGB").resize((size, size)).save(out_path, quality=90)
+
     for split, hf_split, cap in (("train", "train", max_train), ("val", "val", max_val)):
         img_dir, lbl_dir = paths[split]
         ds = load_dataset(repo, split=hf_split, streaming=True)  # lazy, pas de gros DL
+        # decode=False : on recoit les octets JPEG bruts, le decodage (couteux)
+        # part dans le pool de threads au lieu de bloquer le flux.
+        ds = ds.cast_column("image", HFImage(decode=False))
         kept = 0
-        for ex in ds:
-            W, H = ex["width"], ex["height"]
-            boxes = []
-            for (x1, y1, x2, y2), cat in zip(ex["objects"]["bbox"], ex["objects"]["category"]):
-                cls = our_id(cat)
-                if cls is None:
-                    continue  # classe non gardee
-                cx = ((x1 + x2) / 2) / W
-                cy = ((y1 + y2) / 2) / H
-                boxes.append((cls, cx, cy, (x2 - x1) / W, (y2 - y1) / H))
-            if not boxes:
-                continue  # aucune classe utile dans cette image -> on saute
-            ex["image"].convert("RGB").resize((size, size)).save(
-                os.path.join(img_dir, f"{kept:06d}.jpg"), quality=90)
-            _write_label(os.path.join(lbl_dir, f"{kept:06d}.txt"), boxes)
-            kept += 1
-            if kept % 1000 == 0:
-                print(f"[coco] {split}: {kept}/{cap}")
-            if kept >= cap:
-                break
+        pending = deque()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for ex in ds:
+                W, H = ex["width"], ex["height"]
+                boxes = []
+                for (x1, y1, x2, y2), cat in zip(ex["objects"]["bbox"], ex["objects"]["category"]):
+                    cls = our_id(cat)
+                    if cls is None:
+                        continue  # classe non gardee
+                    cx = ((x1 + x2) / 2) / W
+                    cy = ((y1 + y2) / 2) / H
+                    boxes.append((cls, cx, cy, (x2 - x1) / W, (y2 - y1) / H))
+                if not boxes:
+                    continue  # aucune classe utile dans cette image -> on saute
+                pending.append(pool.submit(decode_resize_save, ex["image"],
+                                           os.path.join(img_dir, f"{kept:06d}.jpg")))
+                _write_label(os.path.join(lbl_dir, f"{kept:06d}.txt"), boxes)
+                kept += 1
+                while len(pending) > workers * 4:  # borne la memoire (octets en attente)
+                    pending.popleft().result()
+                if kept % 1000 == 0:
+                    print(f"[coco] {split}: {kept}/{cap}")
+                if kept >= cap:
+                    break
+            while pending:
+                pending.popleft().result()
         print(f"[coco] split '{split}' : {kept} images gardees")
     print(f"[coco] {len(CLASSES)} classes -> {ROOT}")
 
@@ -203,12 +222,13 @@ def main():
     p.add_argument("--n", type=int, default=400, help="nb d'images (synthetic)")
     p.add_argument("--max-train", type=int, default=15000, help="cap train (coco)")
     p.add_argument("--max-val", type=int, default=3000, help="cap val (coco)")
+    p.add_argument("--workers", type=int, default=8, help="threads decode/save (coco)")
     args = p.parse_args()
 
     if args.source == "synthetic":
         make_synthetic(n_total=args.n)
     elif args.source == "coco":
-        make_from_coco(max_train=args.max_train, max_val=args.max_val)
+        make_from_coco(max_train=args.max_train, max_val=args.max_val, workers=args.workers)
     else:
         make_from_hf()
 

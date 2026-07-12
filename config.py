@@ -53,7 +53,8 @@ EPOCHS = 40
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 # --- Post-traitement (inference) ---
-SCORE_THRESHOLD = 0.5   # seuil sur (obj * proba classe)
+SCORE_THRESHOLD = 0.3   # seuil sur (obj * proba classe) — 0.5 masque trop de vraies
+                        # detections avec ce mini-modele entraine en MSE
 IOU_THRESHOLD = 0.5     # seuil IoU pour la NMS
 MAX_BOXES = 20          # nb max de boites gardees apres NMS
 
