@@ -1,15 +1,14 @@
 """Prepare un dataset de detection MULTI-CLASSES au format YOLO dans data/dataset/.
 
-Trois sources (fourni, rien a completer ici) :
+Deux sources (fourni, rien a completer ici) :
   --source synthetic : images synthetiques (une couleur/forme par classe) + labels exacts.
                        Hors-ligne, deterministe. Valide la pipeline.
-  --source coco      : COCO 2017 (detection-datasets/coco) STREAME depuis Hugging Face.
-                       On filtre aux classes de config.CLASSES et on s'arrete apres
-                       MAX_TRAIN / MAX_VAL images -> gros dataset sans tout telecharger.
+  --source bdd       : BDD100K (Berkeley DeepDrive), vraies scenes de conduite,
+                       telecharge via kagglehub (dataset Kaggle solesensei_bdd100k).
+                       Sous-ensemble stratifie proportionnel (--max-train/--max-val).
                        C'est le choix pour de bons resultats.
-  --source hf        : Francesco/road-traffic (~800 images), petit et rapide.
 
-Toutes les sources mappent leurs categories vers config.CLASSES (par NOM) et ignorent
+Les sources mappent leurs categories vers config.CLASSES (par NOM) et ignorent
 les objets/classes non gardes.
 
 Format produit :
@@ -100,137 +99,151 @@ def make_synthetic(n_total=400, size=416, seed=0):
 
 
 # --------------------------------------------------------------------------- #
-# Source 2 : COCO 2017 streame, filtre aux classes de conduite
+# Source 2 : BDD100K (Berkeley DeepDrive) telecharge via Kaggle
 # --------------------------------------------------------------------------- #
-# Les 80 noms de classes COCO, dans l'ordre contigu (0..79) de detection-datasets/coco.
-COCO_NAMES = [
-    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
-    "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench",
-    "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra",
-    "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee", "skis",
-    "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard",
-    "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork", "knife",
-    "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot",
-    "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant", "bed",
-    "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard",
-    "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator", "book",
-    "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush",
-]
-# nom COCO -> nom dans config.CLASSES (les espaces deviennent des underscores).
-COCO_TO_OURS = {name: name.replace(" ", "_") for name in COCO_NAMES}
-
-
-def make_from_coco(max_train=15000, max_val=3000, size=416,
-                   repo="detection-datasets/coco", workers=8):
-    import io
-    from collections import deque
-    from concurrent.futures import ThreadPoolExecutor
-
-    from datasets import load_dataset
-    from datasets import Image as HFImage
-
-    paths = _dirs()
-
-    def our_id(coco_cat):
-        our_name = COCO_TO_OURS.get(COCO_NAMES[coco_cat])
-        return CLASSES.index(our_name) if our_name in CLASSES else None
-
-    def decode_resize_save(raw, out_path):
-        img = Image.open(io.BytesIO(raw["bytes"])) if raw["bytes"] else Image.open(raw["path"])
-        img.convert("RGB").resize((size, size)).save(out_path, quality=90)
-
-    for split, hf_split, cap in (("train", "train", max_train), ("val", "val", max_val)):
-        img_dir, lbl_dir = paths[split]
-        ds = load_dataset(repo, split=hf_split, streaming=True)  # lazy, pas de gros DL
-        # decode=False : on recoit les octets JPEG bruts, le decodage (couteux)
-        # part dans le pool de threads au lieu de bloquer le flux.
-        ds = ds.cast_column("image", HFImage(decode=False))
-        kept = 0
-        pending = deque()
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for ex in ds:
-                W, H = ex["width"], ex["height"]
-                boxes = []
-                for (x1, y1, x2, y2), cat in zip(ex["objects"]["bbox"], ex["objects"]["category"]):
-                    cls = our_id(cat)
-                    if cls is None:
-                        continue  # classe non gardee
-                    cx = ((x1 + x2) / 2) / W
-                    cy = ((y1 + y2) / 2) / H
-                    boxes.append((cls, cx, cy, (x2 - x1) / W, (y2 - y1) / H))
-                if not boxes:
-                    continue  # aucune classe utile dans cette image -> on saute
-                pending.append(pool.submit(decode_resize_save, ex["image"],
-                                           os.path.join(img_dir, f"{kept:06d}.jpg")))
-                _write_label(os.path.join(lbl_dir, f"{kept:06d}.txt"), boxes)
-                kept += 1
-                while len(pending) > workers * 4:  # borne la memoire (octets en attente)
-                    pending.popleft().result()
-                if kept % 1000 == 0:
-                    print(f"[coco] {split}: {kept}/{cap}")
-                if kept >= cap:
-                    break
-            while pending:
-                pending.popleft().result()
-        print(f"[coco] split '{split}' : {kept} images gardees")
-    print(f"[coco] {len(CLASSES)} classes -> {ROOT}")
-
-
-# --------------------------------------------------------------------------- #
-# Source 3 : Francesco/road-traffic (petit, rapide)
-# --------------------------------------------------------------------------- #
-HF_TO_OURS = {
-    "bicycles": "bicycle", "buses": "bus", "motorcycles": "motorcycle",
-    "traffic lights": "traffic_light", "vehicles": "car",
-    # 'crosswalks', 'fire hydrants' -> non presents dans CLASSES par defaut, ignores
+# Categories des labels detection BDD100K -> nos CLASSES. 'rider' compte comme
+# 'person' ; 'traffic sign' est ignore (impossible d'isoler les stop signs) ;
+# on accepte les deux nomenclatures (2018 : bike/motor, 2020 : bicycle/...).
+BDD_TO_OURS = {
+    "person": "person", "pedestrian": "person", "rider": "person",
+    "car": "car", "bus": "bus", "truck": "truck",
+    "bike": "bicycle", "bicycle": "bicycle",
+    "motor": "motorcycle", "motorcycle": "motorcycle",
+    "traffic light": "traffic_light",
 }
 
 
-def make_from_hf(repo="Francesco/road-traffic", size=416):
-    from datasets import load_dataset
+def make_from_bdd(bdd_dir, max_train=8000, max_val=2000, size=416, workers=8, seed=0):
+    """Convertit un sous-ensemble STRATIFIE de BDD100K vers notre format YOLO.
 
+    Attend sous `bdd_dir` (recherche recursive, peu importe l'arborescence exacte) :
+        bdd100k_labels_images_train.json / bdd100k_labels_images_val.json
+        images/100k/train/*.jpg          / images/100k/val/*.jpg
+
+    Echantillonnage stratifie PROPORTIONNEL : les images sont groupees par
+    combinaison de classes presentes, et chaque groupe contribue au subset au
+    prorata de sa taille -> la distribution des classes du subset reflete celle
+    du set complet, sans biais d'ordre du JSON (sequences video voisines).
+    Tirage deterministe via `seed`. data/dataset/ est purge avant conversion.
+    """
+    import glob
+    import json
+    import shutil
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    def find_one(pattern, what):
+        hits = glob.glob(os.path.join(bdd_dir, "**", pattern), recursive=True)
+        if not hits:
+            raise FileNotFoundError(f"{what} introuvable ({pattern}) sous {bdd_dir}")
+        return hits[0]
+
+    shutil.rmtree(ROOT, ignore_errors=True)  # garantit un dataset 100 % BDD
     paths = _dirs()
-    ds = load_dataset(repo)
-    hf_names = ds["train"].features["objects"].feature["category"].names
+    rng = random.Random(seed)
 
-    def our_id(hf_cat):
-        our_name = HF_TO_OURS.get(hf_names[hf_cat])
-        return CLASSES.index(our_name) if our_name in CLASSES else None
+    def resize_save(src_path, out_path):
+        Image.open(src_path).convert("RGB").resize((size, size)).save(out_path, quality=90)
 
-    for hf_split, split in (("train", "train"), ("validation", "val")):
-        if hf_split not in ds:
-            continue
+    def class_pct(items):
+        """% d'instances par classe sur une liste de (src, boxes)."""
+        n = [0] * len(CLASSES)
+        for _, boxes in items:
+            for cls, *_ in boxes:
+                n[cls] += 1
+        total = max(sum(n), 1)
+        return [100.0 * v / total for v in n]
+
+    for split, quota in (("train", max_train), ("val", max_val)):
+        lbl_json = find_one(f"bdd100k_labels_images_{split}.json", f"labels {split}")
+        img_root = os.path.dirname(find_one(os.path.join("images", "100k", split, "*.jpg"),
+                                            f"images {split}"))
         img_dir, lbl_dir = paths[split]
-        for k, ex in enumerate(ds[hf_split]):
-            img = ex["image"].convert("RGB")
-            W, H = img.width, img.height
-            img.resize((size, size)).save(os.path.join(img_dir, f"{k:05d}.jpg"), quality=90)
+
+        with open(lbl_json) as f:
+            entries = json.load(f)
+
+        # --- Passe 1 : indexer les images utiles (boites normalisees) ---
+        usable = []  # liste de (chemin_image, [(cls, cx, cy, w, h), ...])
+        for entry in entries:
+            src = os.path.join(img_root, entry["name"])
+            if not os.path.exists(src):
+                continue  # image absente (ex. archive partielle)
+            with Image.open(src) as im:
+                W, H = im.size  # lecture d'en-tete seulement, pas de decode
             boxes = []
-            for (bx, by, bw, bh), cat in zip(ex["objects"]["bbox"], ex["objects"]["category"]):
-                cls = our_id(cat)
-                if cls is None:
-                    continue
-                boxes.append((cls, (bx + bw / 2) / W, (by + bh / 2) / H, bw / W, bh / H))
-            _write_label(os.path.join(lbl_dir, f"{k:05d}.txt"), boxes)
-        print(f"[hf] split '{split}' : {len(ds[hf_split])} images")
-    print(f"[hf] -> {ROOT}")
+            for obj in entry.get("labels", []):
+                our_name = BDD_TO_OURS.get(obj.get("category"))
+                if our_name is None or "box2d" not in obj:
+                    continue  # classe non gardee ou annotation non-boite (lane...)
+                b = obj["box2d"]
+                boxes.append((CLASSES.index(our_name),
+                              (b["x1"] + b["x2"]) / 2 / W, (b["y1"] + b["y2"]) / 2 / H,
+                              (b["x2"] - b["x1"]) / W, (b["y2"] - b["y1"]) / H))
+            if boxes:
+                usable.append((src, boxes))
+
+        # --- Echantillonnage stratifie proportionnel ---
+        if len(usable) <= quota:
+            sample = list(usable)
+        else:
+            strata = {}  # combinaison de classes presentes -> images
+            for item in usable:
+                key = frozenset(cls for cls, *_ in item[1])
+                strata.setdefault(key, []).append(item)
+            sample = []
+            for group in strata.values():
+                k = round(len(group) * quota / len(usable))
+                sample.extend(rng.sample(group, min(k, len(group))))
+            if len(sample) > quota:      # corrige les arrondis
+                sample = rng.sample(sample, quota)
+            elif len(sample) < quota:
+                chosen = {src for src, _ in sample}
+                rest = [it for it in usable if it[0] not in chosen]
+                sample.extend(rng.sample(rest, quota - len(sample)))
+        rng.shuffle(sample)
+
+        print(f"[bdd] {split}: {len(sample)}/{len(usable)} images "
+              f"(distribution instances complet -> subset)")
+        for name, full, sub in zip(CLASSES, class_pct(usable), class_pct(sample)):
+            if full or sub:
+                print(f"    {name:14s} {full:5.1f}% -> {sub:5.1f}%")
+
+        # --- Passe 2 : conversion (redimensionnement parallele) ---
+        pending = deque()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for kept, (src, boxes) in enumerate(sample):
+                pending.append(pool.submit(resize_save, src,
+                                           os.path.join(img_dir, f"{kept:06d}.jpg")))
+                _write_label(os.path.join(lbl_dir, f"{kept:06d}.txt"), boxes)
+                while len(pending) > workers * 4:
+                    pending.popleft().result()
+            while pending:
+                pending.popleft().result()
+        print(f"[bdd] split '{split}' : {len(sample)} images gardees")
+    print(f"[bdd] {len(CLASSES)} classes -> {ROOT}")
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--source", choices=["synthetic", "coco", "hf"], default="synthetic")
+    p.add_argument("--source", choices=["synthetic", "bdd"], default="synthetic")
     p.add_argument("--n", type=int, default=400, help="nb d'images (synthetic)")
-    p.add_argument("--max-train", type=int, default=15000, help="cap train (coco)")
-    p.add_argument("--max-val", type=int, default=3000, help="cap val (coco)")
-    p.add_argument("--workers", type=int, default=8, help="threads decode/save (coco)")
+    p.add_argument("--max-train", type=int, default=8000, help="cap train (bdd)")
+    p.add_argument("--max-val", type=int, default=2000, help="cap val (bdd)")
+    p.add_argument("--workers", type=int, default=8, help="threads decode/save (bdd)")
+    p.add_argument("--bdd-dir", default=None,
+                   help="dossier BDD100K telecharge via kagglehub (source bdd)")
+    p.add_argument("--seed", type=int, default=0,
+                   help="graine de l'echantillonnage stratifie (bdd)")
     args = p.parse_args()
 
     if args.source == "synthetic":
         make_synthetic(n_total=args.n)
-    elif args.source == "coco":
-        make_from_coco(max_train=args.max_train, max_val=args.max_val, workers=args.workers)
     else:
-        make_from_hf()
+        if not args.bdd_dir:
+            p.error("--source bdd exige --bdd-dir (dossier renvoye par kagglehub)")
+        make_from_bdd(args.bdd_dir, max_train=args.max_train, max_val=args.max_val,
+                      workers=args.workers, seed=args.seed)
 
 
 if __name__ == "__main__":

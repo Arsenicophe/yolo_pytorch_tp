@@ -87,28 +87,34 @@ Note : `"pretrained"` nécessite `torchvision` et télécharge les poids resnet1
 
 ## Données
 
-`data/download_data.py` propose trois sources :
+`data/download_data.py` propose deux sources :
 
 - `--source synthetic` (par défaut, **hors-ligne**) : images synthétiques où **chaque
   classe a sa couleur/forme**, labels YOLO **exacts**. Idéal pour valider la pipeline avant
   de brûler du temps GPU.
-- `--source coco` (**recommandé pour de bons résultats**) : **COCO 2017**
-  (`detection-datasets/coco`, 117k images) **streamé** depuis Hugging Face. On filtre aux
-  8 classes de `CLASSES` et on s'arrête après `--max-train` / `--max-val` images : on ne
-  télécharge donc que ce qu'on consomme. Par défaut **15 000 train / 3 000 val**.
-- `--source hf` : `Francesco/road-traffic` (~800 images), petit et rapide pour un test.
+- `--source bdd` (**recommandé pour de bons résultats**) : **BDD100K** (Berkeley
+  DeepDrive), vraies scènes de conduite (dashcam 1280×720, jour/nuit). Téléchargé via
+  **kagglehub** (dataset Kaggle `solesensei/solesensei_bdd100k`, ~10 Go, mis en cache),
+  puis converti en **sous-ensemble stratifié proportionnel** : les images sont groupées
+  par combinaison de classes présentes et échantillonnées au prorata → la distribution
+  du subset reflète celle du set complet, sans biais d'ordre. Tirage reproductible
+  (`--seed`, défaut 0). Par défaut **8 000 train / 2 000 val**. `data/dataset/` est
+  purgé avant conversion.
 
 ```bash
 python -m data.download_data --source synthetic --n 400          # validation rapide
-python -m data.download_data --source coco                       # 15k/3k (defaut)
-python -m data.download_data --source coco --max-train 8000 --max-val 2000  # plus leger
-python -m data.download_data --source hf                         # mini dataset
+
+python - <<'PY'                                                  # telecharger BDD100K
+import kagglehub
+print(kagglehub.dataset_download("solesensei/solesensei_bdd100k"))
+PY
+python -m data.download_data --source bdd --bdd-dir <chemin_kagglehub>   # 8k/2k stratifie
 ```
 
-**Combien de données ?** `coco` = jusqu'à ~15k images de haute qualité (vs ~800 pour `hf`) :
-c'est ce qui fait la différence entre « ça détecte à peu près » et des résultats corrects.
-Le streaming lit les shards à la volée et s'arrête au cap → ~6-8 Go téléchargés pour 15k
-images sur Colab (disque éphémère ~100 Go, largement suffisant).
+**Mapping des classes BDD** : `rider` → `person`, `bike`/`motor` → `bicycle`/`motorcycle` ;
+`traffic sign` est ignoré (BDD ne distingue pas les stops), donc la classe `stop_sign`
+n'est pas apprise avec cette source. Attention au déséquilibre naturel : ~65 % des
+instances sont des voitures (l'échantillonnage proportionnel le préserve, par choix).
 
 Format YOLO produit dans `data/dataset/` :
 

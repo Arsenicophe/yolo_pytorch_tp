@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(/Users/benaidaraarsenemekondion/miniconda3/envs/monenvironement/bin/python -c ' *)",
+      "Bash(/Users/benaidaraarsenemekondion/miniconda3/envs/monenvironement/bin/python -m data.download_data --source bdd --bdd-dir __TRACKED_VAR__/fake_bdd --max-train 30 --max-val 10)",
+      "Bash(md5 -q data/dataset/labels/train/*.txt)",
+      "Bash(md5 -q)",
+      "Bash(mv __TRACKED_VAR__/ds_backup data/dataset)",
+      "Bash(python3 -)"
+    ]
+  }
+}
