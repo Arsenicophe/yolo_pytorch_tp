@@ -37,6 +37,11 @@ de comparer deux réglages.
 | `IMG_SIZE` | **512 / `S=16`** — résolution native, aucun rééchantillonnage | 416 / `S=13` ; 608 / `S=19` |
 | Anchors | **k-means IoU sur le dataset** | ceux de YOLOv2-VOC |
 | Augmentation | flip horizontal + jitter couleur, train seulement | — |
+| Assignation des cibles | repli sur l'anchor libre suivant | jeter la boîte (règle actuelle) |
+| Objectness | cible = `IoU(prédite, vraie)`, comme YOLOv2 | cible constante `1.0` (YOLOv1) |
+| `noobj` | seuil d'ignore à `IoU > 0.6` | punir tout anchor non responsable |
+| Backbone | gelé puis `layer3`/`layer4` dégelés à `lr × 0.1` | gelé du début à la fin |
+| NMS | par classe (`batched_nms`) | class-agnostic |
 | Source BDD100K | supprimée | — |
 
 ## Le dataset
@@ -216,11 +221,16 @@ class Config:
     lambda_obj: float = 1.0
     lambda_noobj: float = 0.5
     lambda_class: float = 1.0
+    ignore_iou: float = 0.6          # seuil d'ignore sur noobj
 
-    # post-traitement
+    # post-traitement (inference / affichage)
     score_threshold: float = 0.3
     iou_threshold: float = 0.5
-    max_boxes: int = 20
+    max_boxes: int = 50
+
+    # post-traitement (calcul de la mAP) — voir "Deux jeux de seuils"
+    eval_score_threshold: float = 0.001
+    eval_max_boxes: int = 100
 
     # augmentation (train uniquement)
     hflip: float = 0.5
@@ -426,6 +436,63 @@ Le total reste le tenseur scalaire différentiable ; les termes sont des floats
 détachés, destinés au logging. Retour explicite plutôt qu'un attribut
 `self.last_terms` : pas d'état caché dans un module partagé.
 
+### Cible d'objectness = IoU
+
+Actuellement la cible de l'anchor responsable est la constante `1.0` : la
+confiance apprend « y a-t-il un objet ici », oui ou non. YOLOv2 utilise
+`IoU(boîte prédite, boîte vraie)` : la confiance apprend « à quel point ma boîte
+est juste ».
+
+```python
+iou = box_iou_grid(pred_boxes, target_boxes)          # en unites de grille
+obj_loss = BCE(obj_logit[obj], iou.detach()[obj])     # detach : obligatoire
+```
+
+Le `detach()` n'est pas cosmétique — sans lui, le gradient du terme d'objectness
+remonte dans les coordonnées, et le réseau peut réduire la loss en dégradant ses
+boîtes pour faire baisser la cible.
+
+Pourquoi ça compte : à l'inférence, `score = confiance × proba_classe` sert à
+**trier** les boîtes pour la NMS. Avec une cible constante, une boîte mal
+localisée peut sortir à 0,9 et écraser une boîte bien localisée à 0,7. Avec la
+cible IoU, la confiance devient une estimation de qualité et la NMS garde la
+meilleure.
+
+### Seuil d'ignore sur `noobj`
+
+Actuellement `noobj = ~obj` : tout anchor non responsable est poussé vers 0. Un
+anchor voisin qui prédit une boîte recouvrant l'objet à 80 % est donc puni,
+alors que sa prédiction est bonne — il a seulement eu le tort de ne pas être
+désigné.
+
+```python
+ignore = (best_iou_with_any_gt > cfg.ignore_iou) & ~obj
+noobj  = ~obj & ~ignore        # ni recompense, ni puni
+```
+
+`cfg.ignore_iou: float = 0.6`. Les boîtes vraies sont reconstruites depuis le
+tenseur `target` (les anchors avec `obj == 1`) — grâce au repli d'anchor elles
+couvrent désormais la quasi-totalité de la vérité terrain, donc la loss garde sa
+signature `(pred, target)` sans avoir besoin des `labels` bruts.
+
+C'est la cause du symptôme documenté dans le `config.py` actuel :
+
+```python
+SCORE_THRESHOLD = 0.3  # 0.5 masque trop de vraies detections (confiance sature lentement)
+```
+
+Le réseau recevait des signaux contradictoires — bonne prédiction, punition —
+donc la confiance montait lentement. Le seuil abaissé traitait le symptôme.
+
+### `box_iou` par lot
+
+Les deux points ci-dessus ont besoin d'une IoU sur des tenseurs de forme
+`(N, S, S, B, 4)`, alors que `yolo/boxes.py::box_iou` n'accepte que du `(N, 4)`.
+Ajout de `box_iou_pairwise(a, b)` (même forme, IoU élément par élément, pour la
+cible d'objectness) et généralisation de `box_iou` à `(..., 4)` via broadcast
+(pour l'ignore, chaque prédiction contre toutes les GT de son image).
+`yolo/boxes.py` reste sans dépendance au `cfg`.
+
 C'est le diagnostic le plus rentable du projet. Il rend visible d'un coup d'œil
 que `noobj` écrase les trois autres termes au démarrage, et que `class` ne bouge
 pas tant que le bug d'encodage n'est pas corrigé.
@@ -512,6 +579,24 @@ mAP@0.5, AP/<classe> ×11, n_gt/<classe> ×11, precision, recall
 sont les chiffres qui décrivent le comportement réel à l'inférence, alors que
 l'AP intègre sur tous les seuils.
 
+### Deux jeux de seuils
+
+L'AP intègre la courbe précision-rappel **sur toute la plage de scores**. La
+calculer sur des détections déjà filtrées à `score_threshold = 0.3` tronquerait
+la courbe à droite et sous-estimerait l'AP — on ne verrait jamais le rappel
+qu'atteindrait le modèle à seuil bas.
+
+D'où deux jeux, volontairement distincts :
+
+| | seuil de score | max boîtes | usage |
+|---|---|---|---|
+| `score_threshold` / `max_boxes` | 0,3 | 50 | inférence, `infer.py`, images loguées |
+| `eval_score_threshold` / `eval_max_boxes` | 0,001 | 100 | calcul de la mAP |
+
+`max_boxes` passe aussi de 20 à 50. Mesuré sur les 15 000 images : médiane 6
+boîtes, p99 22, **max 32**. À 20, 244 images sont tronquées et 817 boîtes GT
+(0,83 %) deviennent inatteignables — un plafond de rappel gratuit. À 50, zéro.
+
 `n_gt` par classe est exposé délibérément : sans lui, un `AP/trafficLight-YellowLeft`
 de 0,00 se lit comme un échec du modèle alors qu'il porte sur ~4 boîtes.
 
@@ -596,6 +681,7 @@ dernière epoch est toujours évaluée, quel que soit `eval_every`.
 | `model/backbone.py:47` | `@torch.no_grad()` retiré du décorateur ; `torch.no_grad()` appliqué à l'intérieur de `forward` seulement si `self.frozen`. Le gain mémoire est conservé et `freeze_backbone: false` redevient fonctionnel au lieu d'échouer en silence |
 | `yolo/nms.py` | **NMS par classe** : `torchvision.ops.batched_nms(boxes, scores, classes, iou_thr)` au lieu de `nms(boxes, scores, iou_thr)`. La version actuelle est class-agnostic — deux boîtes de classes différentes qui se recouvrent à plus de `iou_thr` (une voiture derrière un camion, un piéton devant une voiture) et l'une des deux est supprimée |
 | `yolo/nms.py` | boîtes clampées dans `[0,1]` avant mise à l'échelle image ; plus de `boxes[:, [0,2]] *= width` in-place |
+| `yolo/nms.py` | `image_shape` devient **obligatoire**. Son défaut actuel `(720, 1280)` est un reste du TP Coursera : appeler `yolo_eval(pred)` sans le préciser rend silencieusement des boîtes à une échelle qui n'a rien à voir avec le dataset (512×512) |
 | `.gitignore` | `data/Self Driving Car/`, `runs/` |
 | `notebooks/01_train_colab.ipynb` | cellule 14 : `sorted(glob.glob(...))[]` → `[0]` (SyntaxError) ; notebook réécrit pour le nouveau CLI, `%tensorboard`, split test |
 | `README.md` | réécrit — il décrit encore 8 classes COCO et BDD100K, tous deux disparus |
@@ -629,7 +715,12 @@ Nouveaux :
 
 Mis à jour : tous les tests existants pour la signature `cfg` ;
 `test_dataset.py::test_build_targets_single_box` (échoue actuellement) ;
-`test_loss.py` pour le retour `(total, terms)` et la somme des termes.
+`test_loss.py` pour le retour `(total, terms)` et la somme des termes, plus deux
+cas neufs — cible d'objectness égale à l'IoU sur une prédiction parfaite, et un
+anchor voisin au-dessus de `ignore_iou` exclu du terme `noobj` ;
+`test_dataset.py` pour le repli d'anchor (trois boîtes forcées sur la même
+cellule et le même meilleur anchor → les trois encodées sur trois anchors) ;
+`test_overfit.py`, qui reste le test capstone de bout en bout.
 
 ## Séquencement
 
