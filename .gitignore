@@ -5,3 +5,5 @@ data/dataset/
 model/checkpoints/
 prediction.jpg
 .DS_Store
+data/Self Driving Car/
+runs/
