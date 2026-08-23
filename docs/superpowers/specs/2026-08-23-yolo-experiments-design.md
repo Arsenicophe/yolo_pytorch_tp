@@ -12,8 +12,9 @@ de comparer deux réglages.
    la classe 0. La loss fait ensuite `target[..., 5:][obj].argmax(-1)`, qui
    renvoie donc toujours 0. `tests/test_dataset.py::test_build_targets_single_box`
    échoue déjà sur ce point.
-2. **La seule métrique est la val loss, et elle ment.** Avec `S=19`, `B=5`, il y a
-   1 805 anchors par image dont ~1 800 vides ; le terme `noobj` domine la somme.
+2. **La seule métrique est la val loss, et elle ment.** Avec `S=13`, `B=5`, il y a
+   845 anchors par image dont la quasi-totalité sont vides ; le terme `noobj`
+   domine la somme.
    La val loss peut baisser régulièrement pendant que le modèle ne détecte rien.
 3. **Aucun découpage test.** Il n'existe que train/val, et le dataset réel
    n'est chargé par aucun code.
@@ -34,8 +35,8 @@ de comparer deux réglages.
 | mAP | VOC faite main, sans dépendance | torchmetrics ; les deux |
 | Variante du dataset | export `b62` seul, `hex32` purgé après le split | garder les deux |
 | Split | 70/15/15 par id de base, **copie physique** | symlinks ; 80/10/10 |
-| `IMG_SIZE` | reste 608 / `S=19` | passage à 416 / `S=13` |
-| Anchors | restent ceux de YOLOv2-VOC | k-means sur le dataset |
+| `IMG_SIZE` | **416 / `S=13`** | rester à 608 / `S=19` |
+| Anchors | restent ceux de YOLOv2-VOC (voir « Risque connu ») | k-means sur le dataset |
 | Augmentation | flip horizontal + jitter couleur, train seulement | — |
 | Source BDD100K | supprimée | — |
 
@@ -92,6 +93,32 @@ et ~2 en test : son AP sera du bruit pur quel que soit le modèle. À signaler
 dans le rapport, pas à corriger. 1 761 images n'ont aucune boîte — elles sont
 conservées, ce sont des négatifs utiles pour le terme `noobj`.
 
+### Risque connu : anchors mal dimensionnés
+
+Les anchors sont exprimés en cellules de grille, donc leur adéquation dépend de
+`S`. Mesuré sur 19 937 boîtes de la variante `precise` :
+
+| | médiane | p90 | p99 | max |
+|---|---:|---:|---:|---:|
+| taille des boîtes en cellules, `S=13` | 0,72 | 2,07 | 5,45 | 9,3 |
+| taille des boîtes en cellules, `S=19` | 1,05 | 3,03 | 7,96 | 13,6 |
+
+Les anchors VOC actuels ont pour tailles géométriques 1,54 / 3,58 / 6,37 / 6,53 /
+10,49 cellules. À `S=13`, **83 % des boîtes sont plus petites que le plus petit
+anchor** (70 % à `S=19`), et le plus gros anchor (10,49) dépasse la plus grande
+boîte du dataset (9,3).
+
+Conséquence : `wh_iou` assignera l'écrasante majorité des objets à l'anchor 0, et
+les anchors 2 à 4 ne seront presque jamais responsables. `B=5` se comporte alors
+comme `B≈1`, ce qui annule l'intérêt des anchors multiples et plafonne le rappel
+sur les objets petits — c'est-à-dire précisément les feux tricolores et les
+piétons.
+
+Décision assumée pour cette itération : on garde les anchors VOC. La
+décomposition de la loss et l'AP par classe rendront le symptôme visible, et un
+`scripts/kmeans_anchors.py` reste ajoutable ensuite sans toucher au reste (les
+anchors sont un champ du YAML).
+
 ## Architecture
 
 ```
@@ -100,7 +127,7 @@ configs/base.yaml          valeurs par défaut de l'expérience de référence
 configs/*.yaml             une expérience = un fichier, `extends: base.yaml`
 
 data/prepare_selfdriving.py   export Roboflow -> data/dataset/{train,val,test}
-data/download_data.py         générateur synthétique, générique sur cfg.classes
+                              (data/download_data.py est supprimé)
 data/dataset.py               YoloDataset(split, cfg) + augmentation + yolo_collate
 
 yolo/boxes.py              inchangé (géométrie pure)
@@ -134,8 +161,8 @@ class Config:
 
     # données / grille
     classes: tuple[str, ...] = DEFAULT_CLASSES     # 11 classes Roboflow
-    img_size: int = 608
-    s: int = 19
+    img_size: int = 416
+    s: int = 13
     b: int = 5
     anchors: tuple[tuple[float, float], ...] = DEFAULT_ANCHORS
 
@@ -294,13 +321,13 @@ Empreinte disque : 1,2 Go → 1,8 Go après la copie → 1,2 Go après la purge.
 dossier `export/` entier peut ensuite être supprimé à la main (600 Mo), le split
 ne le référence plus en mode `copy`.
 
-### `data/download_data.py`
+### Suppression de `data/download_data.py`
 
-La branche `--source bdd` est supprimée (~110 lignes de code mort qui lèvent
-`ValueError` avec les classes actuelles). Le générateur synthétique devient
-générique sur `cfg.classes` : couleur dérivée de l'indice de classe (teinte
-espacée, comme `infer._class_color`), gammes de taille par défaut. Il garde son
-rôle de test de bout en bout hors-ligne.
+Le fichier entier est supprimé, pas réparé. Ses deux sources sont mortes avec les
+classes actuelles (`--source synthetic` lève `IndexError`, `--source bdd` lève
+`ValueError`), les données réelles sont déjà téléchargées, et seul le notebook
+l'appelle — aucun test n'en dépend. `prepare_selfdriving.py` devient l'unique
+point d'entrée des données. `kagglehub` sort des dépendances.
 
 ## 3. `YoloDataset`
 
@@ -435,9 +462,10 @@ build_scheduler(cfg, optimizer) -> (scheduler, steps_on_metric: bool)
   métrique au lieu de l'appeler à vide.
 - `none` — pas de scheduler.
 
-Le warmup n'est pas cosmétique. Au premier batch, ~1 800 des 1 805 anchors sont
-« pas d'objet » ; le gradient initial du terme `noobj` est énorme et un LR plein
-dès le départ pousse le modèle vers l'optimum dégénéré « ne prédire aucun objet ».
+Le warmup n'est pas cosmétique. Au premier batch, la quasi-totalité des 845
+anchors sont « pas d'objet » (une image médiane porte ~7 boîtes) ; le gradient
+initial du terme `noobj` est énorme et un LR plein dès le départ pousse le modèle
+vers l'optimum dégénéré « ne prédire aucun objet ».
 
 ## 8. Boucle d'entraînement
 
@@ -508,7 +536,7 @@ Mis à jour : tous les tests existants pour la signature `cfg` ;
 
 ## Hors périmètre
 
-Décidé explicitement, à ne pas ajouter en chemin : passage à `IMG_SIZE=416`,
-anchors par k-means, mAP@[.5:.95], mosaic/mixup, entraînement multi-échelle,
-early stopping, sweeps automatisés (les expériences se lancent une par une via
-`--config`/`--override`), reprise d'un entraînement interrompu.
+Décidé explicitement, à ne pas ajouter en chemin : anchors par k-means,
+mAP@[.5:.95], mosaic/mixup, entraînement multi-échelle, early stopping, sweeps
+automatisés (les expériences se lancent une par une via `--config`/`--override`),
+reprise d'un entraînement interrompu.
