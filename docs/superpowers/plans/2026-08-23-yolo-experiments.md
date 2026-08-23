@@ -1218,8 +1218,11 @@ def test_unfreeze_puts_batchnorm_back_in_train_mode():
     bb.set_frozen(False, layers=("layer3", "layer4"))
     bb.train()
     assert bb.layer4.training
-    assert not bb.stem.training  # layer3 est dans stem, mais stem reste en eval
-                                 # tant que ses autres blocs sont geles
+    # stem repasse en train lui aussi : les activations en amont ont change, donc
+    # ses BatchNorm doivent suivre la nouvelle distribution plutot que rester sur
+    # celles d'ImageNet. Ses poids restent geles via requires_grad, ce que verifie
+    # test_unfreeze_only_touches_the_named_layers.
+    assert bb.stem.training
 
 
 def test_backbone_shapes_follow_the_image_size():
@@ -2402,7 +2405,8 @@ git commit -m "refactor: drop the config compatibility shim, Config is the only 
   - `variant(hash_str: str) -> str` — `"quantized"` ou `"precise"`
   - `index_export(src: str, keep: str) -> dict[str, ExportItem]` — clé = id de base ; `ExportItem` est un `NamedTuple(base_id: str, image: str, label: str, classes: frozenset[int])`
   - `split_ids(items: dict[str, ExportItem], ratios: tuple[float, float, float], seed: int) -> dict[str, str]` — id → `"train"|"val"|"test"`
-  - `prepare(src: str, cfg: Config, ratios=(0.70, 0.15, 0.15), seed: int = 0, mode: str = "copy", root: str = ROOT) -> dict[str, str]`
+  - `prepare(src: str, cfg: Config, ratios=(0.70, 0.15, 0.15), seed: int = 0, mode: str = "copy", keep: str = "precise", root: str = ROOT) -> dict[str, str]`
+  - `STEM_PATTERN: re.Pattern` — nom **public**, réutilisé par `scripts/kmeans_anchors.py` (tâche 14)
 
 - [ ] **Step 1: Écrire les tests qui échouent**
 
@@ -2585,7 +2589,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "dataset")
 SPLITS = ("train", "val", "test")
 
-_STEM = re.compile(r"^(?P<id>.+)_jpg\.rf\.(?P<hash>[0-9A-Za-z]+)$")
+STEM_PATTERN = re.compile(r"^(?P<id>.+)_jpg\.rf\.(?P<hash>[0-9A-Za-z]+)$")
 
 
 class ExportItem(NamedTuple):
@@ -2612,7 +2616,7 @@ def index_export(src: str, keep: str) -> dict[str, ExportItem]:
     for name in sorted(os.listdir(src)):
         if not name.endswith(".jpg"):
             continue
-        match = _STEM.match(os.path.splitext(name)[0])
+        match = STEM_PATTERN.match(os.path.splitext(name)[0])
         if match is None:
             unmatched += 1
             continue
@@ -2933,7 +2937,7 @@ def purge_quantized(src: str, root: str = ROOT) -> int:
         stem, ext = os.path.splitext(name)
         if ext not in (".jpg", ".txt"):
             continue
-        match = _STEM.match(stem)
+        match = STEM_PATTERN.match(stem)
         if match is not None and variant(match["hash"]) == "quantized":
             os.remove(os.path.join(src, name))
             removed += 1
@@ -3085,7 +3089,7 @@ import os
 import numpy as np
 
 from config import Config
-from data.prepare_selfdriving import _STEM, variant
+from data.prepare_selfdriving import STEM_PATTERN, variant
 
 
 def iou_wh(boxes: np.ndarray, anchors: np.ndarray) -> np.ndarray:
@@ -3136,7 +3140,7 @@ def load_boxes(src: str, s: int, keep: str = "precise") -> np.ndarray:
         stem, ext = os.path.splitext(name)
         if ext != ".txt":
             continue
-        match = _STEM.match(stem)
+        match = STEM_PATTERN.match(stem)
         if match is None or (keep != "all" and variant(match["hash"]) != keep):
             continue
         with open(os.path.join(src, name)) as f:
