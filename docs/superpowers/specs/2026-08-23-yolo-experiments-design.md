@@ -1,0 +1,442 @@
+# Mini-YOLO : config d'expérience, métriques, LR decay, split train/val/test
+
+Design validé le 2026-08-23.
+
+## Problème
+
+Le projet entraîne un YOLOv2-lite mais ne permet ni de mesurer si ça marche, ni
+de comparer deux réglages.
+
+1. **La classification ne peut pas apprendre.** `data/dataset.py:58` écrit
+   `target[i,j,a,5] = cls` — l'indice de classe atterrit dans le slot one-hot de
+   la classe 0. La loss fait ensuite `target[..., 5:][obj].argmax(-1)`, qui
+   renvoie donc toujours 0. `tests/test_dataset.py::test_build_targets_single_box`
+   échoue déjà sur ce point.
+2. **La seule métrique est la val loss, et elle ment.** Avec `S=19`, `B=5`, il y a
+   1 805 anchors par image dont ~1 800 vides ; le terme `noobj` domine la somme.
+   La val loss peut baisser régulièrement pendant que le modèle ne détecte rien.
+3. **Aucun découpage test.** Il n'existe que train/val, et le dataset réel
+   n'est chargé par aucun code.
+4. **La config est un jeu de constantes globales lues à l'import.** Impossible de
+   lancer deux expériences dans un même processus, ni de surcharger un
+   hyperparamètre : `def filter_boxes(..., threshold=SCORE_THRESHOLD)` fige la
+   valeur au moment de l'import.
+5. **`config.CLASSES` a dérivé sans que le reste suive.** Les 11 classes Roboflow
+   sont correctes et correspondent exactement à `_darknet.labels`, mais
+   `data/download_data.py` connaît encore les 8 anciens noms COCO : ses deux
+   sources lèvent une exception avant de produire quoi que ce soit.
+
+## Décisions prises
+
+| Question | Décision | Écarté |
+|---|---|---|
+| Config agnostique | Dataclass `Config` gelée + YAML, injectée explicitement | Globales mutables ; Hydra |
+| mAP | VOC faite main, sans dépendance | torchmetrics ; les deux |
+| Split | 70/15/15 par id de base, doublons dans le même split | Dédup ; 80/10/10 |
+| `IMG_SIZE` | reste 608 / `S=19` | passage à 416 / `S=13` |
+| Anchors | restent ceux de YOLOv2-VOC | k-means sur le dataset |
+| Augmentation | flip horizontal + jitter couleur, train seulement | — |
+| Source BDD100K | supprimée | — |
+
+## Le dataset
+
+`data/Self Driving Car/export/` (Roboflow, non versionné) : 29 800 fichiers image
+au format YOLO Darknet, 512×512, et un `_darknet.labels` de 11 classes identique
+à `config.CLASSES`, dans le même ordre.
+
+Deux propriétés contraignent le design :
+
+- **29 800 fichiers pour 15 000 images uniques.** Roboflow a exporté ~2 variantes
+  par image sous des hashs différents (`<id>_jpg.rf.<hash>.jpg`). Un split
+  aléatoire par fichier produirait une fuite train/val quasi certaine.
+- **Déséquilibre extrême** sur 168 240 instances : `car` 63,7 %, `pedestrian`
+  11,5 %, `trafficLight-Red` 7,9 %, puis une longue traîne jusqu'à
+  `trafficLight-YellowLeft` (26 instances au total, soit ~13 uniques dont ~4
+  atterriront en val). Toute
+  métrique agrégée sera dominée par `car` ; l'AP par classe est donc obligatoire,
+  et l'AP des classes rares n'aura aucune signification statistique.
+
+## Architecture
+
+```
+config.py                  Config (dataclass gelée) + from_yaml + overrides
+configs/base.yaml          valeurs par défaut de l'expérience de référence
+configs/*.yaml             une expérience = un fichier, `extends: base.yaml`
+
+data/prepare_selfdriving.py   export Roboflow -> data/dataset/{train,val,test}
+data/download_data.py         générateur synthétique, générique sur cfg.classes
+data/dataset.py               YoloDataset(split, cfg) + augmentation + yolo_collate
+
+yolo/boxes.py              inchangé (géométrie pure)
+yolo/decode.py             decode_predictions(pred, cfg)
+yolo/nms.py                yolo_eval(pred, cfg, image_shape)
+yolo/loss.py               YoloLoss(cfg) -> (total, terms)
+
+model/backbone.py          BackbonePretrained(freeze)
+model/detector.py          TinyYOLO(cfg)
+
+engine/metrics.py          mAP VOC + precision/recall
+engine/tracking.py         SummaryWriter + metrics.csv + config résolu
+engine/train.py            CLI --config/--override, scheduler, boucle
+infer.py                   CLI --config
+```
+
+Le principe : **aucun module n'importe de constante de config**. Le `Config` est
+construit une fois au point d'entrée et descend par les constructeurs et les
+signatures. `yolo/boxes.py` reste sans cfg — c'est de la géométrie pure, et cette
+absence de dépendance est un test de la qualité du découpage.
+
+---
+
+## 1. `Config`
+
+```python
+@dataclass(frozen=True)
+class Config:
+    name: str = "base"
+    seed: int = 0
+
+    # données / grille
+    classes: tuple[str, ...] = DEFAULT_CLASSES     # 11 classes Roboflow
+    img_size: int = 608
+    s: int = 19
+    b: int = 5
+    anchors: tuple[tuple[float, float], ...] = DEFAULT_ANCHORS
+
+    # backbone
+    freeze_backbone: bool = True
+
+    # entraînement
+    batch_size: int = 16
+    lr: float = 1e-3
+    weight_decay: float = 0.0
+    epochs: int = 10
+    num_workers: int = 2
+    device: str | None = None        # None -> auto cuda/cpu
+
+    # décroissance du LR
+    scheduler: str = "cosine"        # none | cosine | step | plateau
+    warmup_epochs: int = 1
+    lr_min: float = 1e-5
+    step_size: int = 10              # scheduler=step
+    gamma: float = 0.1               # scheduler=step
+    plateau_patience: int = 3        # scheduler=plateau
+
+    # loss
+    lambda_coord: float = 5.0
+    lambda_obj: float = 1.0
+    lambda_noobj: float = 0.5
+    lambda_class: float = 1.0
+
+    # post-traitement
+    score_threshold: float = 0.3
+    iou_threshold: float = 0.5
+    max_boxes: int = 20
+
+    # augmentation (train uniquement)
+    hflip: float = 0.5
+    color_jitter: float = 0.2
+
+    # évaluation
+    map_iou: float = 0.5
+    eval_max_images: int | None = 1000
+    eval_every: int = 1
+    log_images_every: int = 5
+
+    @property
+    def c(self) -> int:
+        return len(self.classes)
+
+    def anchors_tensor(self, device=None) -> torch.Tensor: ...   # (b, 2), mis en cache
+```
+
+`__post_init__` valide :
+
+- `s == img_size // 32` — cohérence avec le stride du backbone
+- `len(anchors) == b`, chaque anchor de longueur 2 et strictement positif
+- `scheduler` dans `{none, cosine, step, plateau}`
+- `0 <= hflip <= 1`, `0 <= color_jitter`, seuils dans `[0, 1]`
+- `classes` non vide et sans doublon
+
+C'est exactement le contrôle qui manquait : la dérive de `CLASSES` aurait été
+attrapée au chargement au lieu de casser silencieusement.
+
+`anchors_tensor` délègue à une fonction libre de module décorée
+`@functools.lru_cache`, prenant `(anchors_tuple, device_str)`. Le dataclass étant
+gelé et le tuple hashable, le cache est correct sans état d'instance.
+
+### Chargement
+
+```python
+Config.from_yaml("configs/exp.yaml")          # suit `extends:` récursivement
+Config.from_yaml(path, overrides=["lr=3e-4", "epochs=30", "scheduler=plateau"])
+```
+
+- `extends: base.yaml` — chemin relatif au fichier qui l'écrit, fusion peu
+  profonde, une seule chaîne d'héritage (pas de listes de bases). Cycle détecté →
+  erreur.
+- Les overrides sont convertis d'après les annotations de la dataclass
+  (`int`/`float`/`bool`/`str`). Une clé inconnue est une erreur, pas un
+  avertissement — une faute de frappe dans un sweep doit s'arrêter tout de suite.
+- `to_yaml()` sérialise le config résolu dans le dossier du run.
+
+### Fichiers d'expérience
+
+`configs/base.yaml` porte toutes les valeurs par défaut explicitement (il sert de
+documentation lisible). Les autres n'écrivent que leurs différences :
+
+```yaml
+# configs/lr_3e4_plateau.yaml
+extends: base.yaml
+name: lr_3e4_plateau
+lr: 3.0e-4
+scheduler: plateau
+```
+
+## 2. Découpage train/val/test
+
+`data/prepare_selfdriving.py` :
+
+```
+python -m data.prepare_selfdriving \
+    --src "data/Self Driving Car/export" \
+    --ratios 0.70 0.15 0.15 --seed 0 --mode symlink
+```
+
+1. Lit `_darknet.labels` et **exige** l'égalité stricte, ordre compris, avec
+   `cfg.classes`. Sinon : erreur nommant la première différence.
+2. Regroupe les fichiers par id de base via `^(?P<id>.+)_jpg\.rf\.[0-9A-Za-z]+\.(jpg|txt)$`.
+   Un fichier qui ne matche pas est compté et signalé, pas ignoré en silence.
+3. Strate = `frozenset` des classes présentes dans l'id (union sur ses variantes).
+   Allocation proportionnelle de chaque strate aux trois splits, tirage seedé.
+   Les restes d'arrondi sont réattribués depuis les ids non encore choisis.
+4. Écrit `data/dataset/{images,labels}/{train,val,test}/`. **Les variantes d'un
+   même id vont toutes dans le même split** — c'est ce qui empêche la fuite.
+5. `--mode symlink` (défaut) ou `--mode copy` (pour Colab, où les liens
+   symboliques ne survivent pas à une archive).
+6. Écrit `data/dataset/split_manifest.json` : `{id: split}`, ratios, seed,
+   comptages. Le split devient auditable et rejouable.
+7. Affiche la distribution des classes par split, en instances et en %.
+
+`data/dataset/` est purgé au préalable : les 120 images synthétiques qui s'y
+trouvent ont été générées avec l'ancien mapping de classes et leurs indices sont
+faux.
+
+### `data/download_data.py`
+
+La branche `--source bdd` est supprimée (~110 lignes de code mort qui lèvent
+`ValueError` avec les classes actuelles). Le générateur synthétique devient
+générique sur `cfg.classes` : couleur dérivée de l'indice de classe (teinte
+espacée, comme `infer._class_color`), gammes de taille par défaut. Il garde son
+rôle de test de bout en bout hors-ligne.
+
+## 3. `YoloDataset`
+
+```python
+YoloDataset(split: str, cfg: Config, root: str = ROOT, augment: bool | None = None)
+# augment=None -> True si split == "train"
+__getitem__ -> (image, target, labels)
+yolo_collate(batch) -> (images, targets, list[labels])
+```
+
+Le troisième élément est nécessaire : `build_targets` perd des boîtes (deux
+objets sur la même cellule et le même anchor → le second est écrasé). Mesurer la
+mAP contre le tenseur `target` reviendrait à la mesurer contre une vérité terrain
+déjà corrompue. `labels` est de longueur variable, d'où le `collate_fn` qui le
+garde en liste plutôt que de l'empiler.
+
+`build_targets(labels, cfg)` corrige le bug d'encodage :
+
+```python
+target[i, j, a, 5 + cls] = 1.0     # au lieu de target[i, j, a, 5] = cls
+```
+
+### Augmentation
+
+Appliquée avant `build_targets`, sur les boîtes normalisées, train uniquement,
+tirée depuis un `random.Random` semé par `(cfg.seed, idx, epoch)` pour rester
+reproductible entre workers.
+
+- **Flip horizontal**, probabilité `cfg.hflip` : image miroir, `cx -> 1 - cx`,
+  classes inchangées. Légitime ici car aucune classe n'est chirale —
+  `GreenLeft`/`RedLeft` désignent la flèche affichée par le feu, pas une
+  orientation dans l'image.
+- **Jitter couleur**, amplitude `cfg.color_jitter` : luminosité, contraste,
+  saturation multipliés par `1 + U(-a, a)`. Géométrie inchangée, donc boîtes
+  inchangées.
+
+## 4. Loss : décomposition par terme
+
+```python
+YoloLoss(cfg).forward(pred, target) -> tuple[Tensor, dict[str, float]]
+# (total, {"coord": …, "obj": …, "noobj": …, "class": …})
+```
+
+Le total reste le tenseur scalaire différentiable ; les termes sont des floats
+détachés, destinés au logging. Retour explicite plutôt qu'un attribut
+`self.last_terms` : pas d'état caché dans un module partagé.
+
+C'est le diagnostic le plus rentable du projet. Il rend visible d'un coup d'œil
+que `noobj` écrase les trois autres termes au démarrage, et que `class` ne bouge
+pas tant que le bug d'encodage n'est pas corrigé.
+
+`tests/test_loss.py` est mis à jour : la somme des quatre termes doit égaler le
+total à `1e-5` près.
+
+## 5. `engine/metrics.py`
+
+```python
+match_detections(pred_boxes, pred_scores, gt_boxes, iou_thr) -> (tp, fp)
+average_precision(tp, fp, n_gt) -> float
+class MeanAveragePrecision:
+    def __init__(self, cfg, iou_threshold=None)
+    def update(self, preds_per_image, gts_per_image) -> None
+    def compute(self) -> dict[str, float]
+```
+
+Protocole VOC, une classe à la fois :
+
+1. Toutes les détections de la classe, sur tout le dataset, triées par score
+   décroissant.
+2. Matching greedy par IoU ≥ `map_iou`, une GT ne peut être matchée qu'une fois ;
+   une détection sur une GT déjà prise est un faux positif.
+3. Precision/recall cumulés, AP par interpolation tous points (VOC 2010+ / COCO).
+4. Une classe sans aucune GT est exclue de la moyenne — elle serait sinon
+   comptée 0 et écraserait la mAP.
+
+`compute()` renvoie :
+
+```
+mAP@0.5, AP/<classe> ×11, n_gt/<classe> ×11, precision, recall
+```
+
+`precision` et `recall` sont micro-moyennés au seuil `cfg.score_threshold` : ce
+sont les chiffres qui décrivent le comportement réel à l'inférence, alors que
+l'AP intègre sur tous les seuils.
+
+`n_gt` par classe est exposé délibérément : sans lui, un `AP/trafficLight-YellowLeft`
+de 0,00 se lit comme un échec du modèle alors qu'il porte sur ~4 boîtes.
+
+**Coût.** Décoder puis NMS sur 4 500 images de val à chaque epoch est lourd.
+`cfg.eval_max_images` sous-échantillonne — sous-ensemble **fixe** (les N premiers
+après un tri déterministe), pas retiré à chaque epoch, sinon les courbes sont
+bruitées par le changement d'échantillon. La mAP complète est calculée une fois
+sur **test**, à la fin, avec le meilleur checkpoint.
+
+## 6. `engine/tracking.py`
+
+```python
+Tracker(cfg, out_dir="runs", force=False)
+  .log_scalars(step, dict) / .log_images(step, images) / .log_hparams(metrics)
+  .close()
+```
+
+Dossier `runs/<cfg.name>_seed<seed>/`. Existe déjà et non vide → erreur, sauf
+`--force` : écraser silencieusement les résultats d'une expérience précédente est
+la façon la plus simple de perdre un résultat.
+
+Écrit trois choses, volontairement redondantes :
+
+- **TensorBoard** (`SummaryWriter`) : `loss/{train,val}/{total,coord,obj,noobj,class}`,
+  `metrics/{mAP@0.5,precision,recall}`, `AP/<classe>`, `lr`. Tous les
+  `cfg.log_images_every` epochs, une grille de 8 images de val avec les boîtes
+  prédites via `add_image`.
+- **`add_hparams`** au démarrage, complété par les métriques finales. C'est le
+  livrable central du tuning : l'onglet HPARAMS donne un tableau triable de
+  toutes les expériences (lr × scheduler × lambdas → mAP finale).
+- **`metrics.csv` et `config.yaml`** dans le dossier du run, pour relire les
+  résultats sans dépendre de TensorBoard.
+
+Sur Colab : `%load_ext tensorboard` puis `%tensorboard --logdir runs`.
+
+## 7. Décroissance du LR
+
+```python
+build_scheduler(cfg, optimizer) -> (scheduler, steps_on_metric: bool)
+```
+
+- `cosine` (défaut) — warmup linéaire sur `cfg.warmup_epochs` puis
+  `CosineAnnealingLR` jusqu'à `lr_min`, assemblés par `SequentialLR`.
+- `step` — `StepLR(step_size, gamma)`.
+- `plateau` — `ReduceLROnPlateau(mode="max", patience=plateau_patience)` sur la
+  **mAP**, pas sur la val loss. `steps_on_metric=True` : la boucle lui passe la
+  métrique au lieu de l'appeler à vide.
+- `none` — pas de scheduler.
+
+Le warmup n'est pas cosmétique. Au premier batch, ~1 800 des 1 805 anchors sont
+« pas d'objet » ; le gradient initial du terme `noobj` est énorme et un LR plein
+dès le départ pousse le modèle vers l'optimum dégénéré « ne prédire aucun objet ».
+
+## 8. Boucle d'entraînement
+
+```
+python -m engine.train --config configs/base.yaml [--override k=v ...] [--force]
+```
+
+Par epoch : train → (tous les `eval_every`) éval sur val avec loss décomposée +
+mAP → log → scheduler → checkpoint.
+
+**Le checkpoint est sélectionné sur la mAP, pas sur la val loss** — c'est la
+conséquence directe du problème 2. `best.pt` est écrit dans le dossier du run
+(plus dans `model/checkpoints/`, pour que deux expériences ne s'écrasent pas), et
+contient le state dict, l'epoch, les métriques et le config sérialisé, afin qu'un
+checkpoint soit rechargeable sans son YAML.
+
+Corollaire de `eval_every > 1` : le checkpoint n'est envisagé que sur les epochs
+où l'éval tourne, et `plateau` ne reçoit sa métrique que sur ces epochs-là. La
+dernière epoch est toujours évaluée, quel que soit `eval_every`.
+
+À la fin : rechargement de `best.pt`, mAP complète sur **test**, écriture de
+`test_metrics.json`. Le split test n'est touché qu'à ce moment.
+
+## 9. Corrections
+
+| Fichier | Correction |
+|---|---|
+| `data/dataset.py:58` | `target[i,j,a,5+cls] = 1.0` — débloque la classification |
+| `model/backbone.py:47` | `@torch.no_grad()` retiré du décorateur ; `torch.no_grad()` appliqué à l'intérieur de `forward` seulement si `self.frozen`. Le gain mémoire est conservé et `freeze_backbone: false` redevient fonctionnel au lieu d'échouer en silence |
+| `yolo/nms.py` | boîtes clampées dans `[0,1]` avant mise à l'échelle image ; plus de `boxes[:, [0,2]] *= width` in-place |
+| `.gitignore` | `data/Self Driving Car/`, `runs/` |
+| `notebooks/01_train_colab.ipynb` | cellule 14 : `sorted(glob.glob(...))[]` → `[0]` (SyntaxError) ; notebook réécrit pour le nouveau CLI, `%tensorboard`, split test |
+| `README.md` | réécrit — il décrit encore 8 classes COCO et BDD100K, tous deux disparus |
+| `requirements.txt` | `+ tensorboard`, `+ pyyaml`, `- kagglehub` |
+
+Note d'environnement : `torchvision` est déjà dans `requirements.txt` mais absent
+de l'environnement local, ce qui empêche `test_model.py`, `test_nms.py` et
+`test_overfit.py` d'être seulement collectés.
+
+## Tests
+
+Nouveaux :
+
+- `test_config.py` — chargement YAML, `extends`, overrides typés, clé inconnue
+  rejetée, chaque validation de `__post_init__`, aller-retour `to_yaml`.
+- `test_metrics.py` — AP sur cas jouets calculés à la main : détecteur parfait →
+  1,0 ; un faux positif ; une GT manquée ; l'ordre des scores change l'AP ; deux
+  détections sur une même GT → 1 TP + 1 FP ; classe sans GT exclue de la moyenne.
+- `test_split.py` — aucun id de base présent dans deux splits ; ratios dans la
+  tolérance ; même seed → même manifest ; `_darknet.labels` divergent → erreur.
+- `test_augment.py` — flip : `cx -> 1-cx`, classes et `w/h` inchangés ; jitter :
+  boîtes strictement inchangées ; `augment=False` sur val et test.
+
+Mis à jour : tous les tests existants pour la signature `cfg` ;
+`test_dataset.py::test_build_targets_single_box` (échoue actuellement) ;
+`test_loss.py` pour le retour `(total, terms)` et la somme des termes.
+
+## Séquencement
+
+| Phase | Contenu | Pourquoi à ce moment |
+|---|---|---|
+| **P0** | Corrections §9 + `.gitignore` + `requirements` | Sans le one-hot, aucune métrique ne veut rien dire |
+| **P1** | `Config` + refactor de l'injection + `test_config` | Tout le reste prend `cfg` en paramètre |
+| **P2** | `prepare_selfdriving` + `YoloDataset` + augmentation | Fournit les vraies données et le split test |
+| **P3** | `engine/metrics.py` + décomposition de la loss | Nécessite P2 pour être validé sur du réel |
+| **P4** | Scheduler + `tracking.py` + boucle d'entraînement | Consomme P3 pour la sélection de checkpoint |
+| **P5** | README + notebook | Documente l'état final |
+
+## Hors périmètre
+
+Décidé explicitement, à ne pas ajouter en chemin : passage à `IMG_SIZE=416`,
+anchors par k-means, mAP@[.5:.95], mosaic/mixup, entraînement multi-échelle,
+early stopping, sweeps automatisés (les expériences se lancent une par une via
+`--config`/`--override`), reprise d'un entraînement interrompu.
