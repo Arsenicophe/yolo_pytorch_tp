@@ -32,7 +32,8 @@ de comparer deux réglages.
 |---|---|---|
 | Config agnostique | Dataclass `Config` gelée + YAML, injectée explicitement | Globales mutables ; Hydra |
 | mAP | VOC faite main, sans dépendance | torchmetrics ; les deux |
-| Split | 70/15/15 par id de base, doublons dans le même split | Dédup ; 80/10/10 |
+| Variante du dataset | export `b62` seul, `hex32` purgé après le split | garder les deux |
+| Split | 70/15/15 par id de base, **copie physique** | symlinks ; 80/10/10 |
 | `IMG_SIZE` | reste 608 / `S=19` | passage à 416 / `S=13` |
 | Anchors | restent ceux de YOLOv2-VOC | k-means sur le dataset |
 | Augmentation | flip horizontal + jitter couleur, train seulement | — |
@@ -40,21 +41,56 @@ de comparer deux réglages.
 
 ## Le dataset
 
-`data/Self Driving Car/export/` (Roboflow, non versionné) : 29 800 fichiers image
-au format YOLO Darknet, 512×512, et un `_darknet.labels` de 11 classes identique
-à `config.CLASSES`, dans le même ordre.
+`data/Self Driving Car/export/` (Roboflow, non versionné) : 29 800 images au
+format YOLO Darknet, 512×512, et un `_darknet.labels` de 11 classes identique à
+`config.CLASSES`, dans le même ordre.
 
-Deux propriétés contraignent le design :
+### Deux exports superposés
 
-- **29 800 fichiers pour 15 000 images uniques.** Roboflow a exporté ~2 variantes
-  par image sous des hashs différents (`<id>_jpg.rf.<hash>.jpg`). Un split
-  aléatoire par fichier produirait une fuite train/val quasi certaine.
-- **Déséquilibre extrême** sur 168 240 instances : `car` 63,7 %, `pedestrian`
-  11,5 %, `trafficLight-Red` 7,9 %, puis une longue traîne jusqu'à
-  `trafficLight-YellowLeft` (26 instances au total, soit ~13 uniques dont ~4
-  atterriront en val). Toute
-  métrique agrégée sera dominée par `car` ; l'AP par classe est donc obligatoire,
-  et l'AP des classes rares n'aura aucune signification statistique.
+Le dossier contient **deux exports Roboflow du même dataset**, distinguables par
+le format du hash dans `<id>_jpg.rf.<hash>.jpg` :
+
+| | `b62` (20 car. mixtes) | `hex32` (32 hex minuscules) |
+|---|---:|---:|
+| Images | **15 000** | 14 800 |
+| Boîtes | **97 942** | 96 597 |
+| Dimensions | 512×512 | 512×512 |
+| Dénominateurs des coordonnées | 1920, 1200, 960, 600, 320 | 1024, 512, 256 (100 % puissances de 2) |
+
+Les coordonnées `b62` ont pour dénominateurs les dimensions natives des photos
+Udacity (1920×1200) : précision pleine. Les `hex32` sont arrondies sur la grille
+512×512 après redimensionnement — `0.8703124999999999` devient `0.8701171875`,
+soit exactement 891/1024. Vérifié sur 30 paires : mêmes classes, même nombre de
+boîtes, seules les coordonnées changent ; les images sont les mêmes scènes
+ré-encodées en JPEG (écart pixel max médian de 20).
+
+**`b62` domine donc strictement `hex32`** : plus d'images (les 200 ids sans paire
+sont tous `b62`), plus de boîtes, coordonnées non arrondies. Garder les deux
+n'apporterait aucune scène nouvelle — seulement un doublement du temps d'epoch
+pour ré-entraîner sur les mêmes photos avec des labels plus grossiers. Le
+dataset de travail est donc `b62` seul : **15 000 images, 97 942 boîtes**.
+
+### Déséquilibre des classes
+
+| classe | boîtes | part |
+|---|---:|---:|
+| car | 64 399 | 65,8 % |
+| pedestrian | 10 806 | 11,0 % |
+| trafficLight-Red | 6 870 | 7,0 % |
+| trafficLight-Green | 5 465 | 5,6 % |
+| truck | 3 623 | 3,7 % |
+| trafficLight | 2 568 | 2,6 % |
+| biker | 1 864 | 1,9 % |
+| trafficLight-RedLeft | 1 751 | 1,8 % |
+| trafficLight-GreenLeft | 310 | 0,3 % |
+| trafficLight-Yellow | 272 | 0,3 % |
+| trafficLight-YellowLeft | 14 | 0,014 % |
+
+Toute métrique agrégée sera dominée par `car` ; l'AP par classe est donc
+obligatoire. `trafficLight-YellowLeft` compte 14 boîtes en tout, soit ~2 en val
+et ~2 en test : son AP sera du bruit pur quel que soit le modèle. À signaler
+dans le rapport, pas à corriger. 1 761 images n'ont aucune boîte — elles sont
+conservées, ce sont des négatifs utiles pour le terme `noobj`.
 
 ## Architecture
 
@@ -200,27 +236,63 @@ scheduler: plateau
 ```
 python -m data.prepare_selfdriving \
     --src "data/Self Driving Car/export" \
-    --ratios 0.70 0.15 0.15 --seed 0 --mode symlink
+    --ratios 0.70 0.15 0.15 --seed 0 --variant precise --mode copy
 ```
 
 1. Lit `_darknet.labels` et **exige** l'égalité stricte, ordre compris, avec
    `cfg.classes`. Sinon : erreur nommant la première différence.
-2. Regroupe les fichiers par id de base via `^(?P<id>.+)_jpg\.rf\.[0-9A-Za-z]+\.(jpg|txt)$`.
-   Un fichier qui ne matche pas est compté et signalé, pas ignoré en silence.
-3. Strate = `frozenset` des classes présentes dans l'id (union sur ses variantes).
-   Allocation proportionnelle de chaque strate aux trois splits, tirage seedé.
-   Les restes d'arrondi sont réattribués depuis les ids non encore choisis.
-4. Écrit `data/dataset/{images,labels}/{train,val,test}/`. **Les variantes d'un
-   même id vont toutes dans le même split** — c'est ce qui empêche la fuite.
-5. `--mode symlink` (défaut) ou `--mode copy` (pour Colab, où les liens
-   symboliques ne survivent pas à une archive).
-6. Écrit `data/dataset/split_manifest.json` : `{id: split}`, ratios, seed,
-   comptages. Le split devient auditable et rejouable.
-7. Affiche la distribution des classes par split, en instances et en %.
+2. Regroupe les fichiers par id de base via
+   `^(?P<id>.+)_jpg\.rf\.(?P<hash>[0-9A-Za-z]+)\.(jpg|txt)$`. Un fichier qui ne
+   matche pas est compté et signalé, pas ignoré en silence.
+3. Classe chaque fichier par variante et ne garde que `precise` :
+
+   ```python
+   def variant(hash_str: str) -> str:
+       """32 hex minuscules -> export quantifie ; sinon -> export pleine precision."""
+       return "quantized" if (len(hash_str) == 32
+                              and hash_str.islower()
+                              and all(c in "0123456789abcdef" for c in hash_str)) else "precise"
+   ```
+
+   `--variant precise` (défaut) | `quantized` | `all`. Le script vérifie les
+   comptages attendus (15 000 `precise` / 14 800 `quantized`) et s'arrête si
+   l'export change — un dataset re-téléchargé sous une autre forme ne doit pas
+   passer en silence.
+4. Strate = `frozenset` des classes présentes dans le label de l'id. Allocation
+   proportionnelle de chaque strate aux trois splits, tirage seedé. Les restes
+   d'arrondi sont réattribués depuis les ids non encore choisis. Les images sans
+   boîte forment leur propre strate (`frozenset()`) et sont donc réparties
+   proportionnellement elles aussi.
+5. Écrit `data/dataset/{images,labels}/{train,val,test}/` — **10 500 / 2 250 /
+   2 250**. Le groupement par id de base est conservé bien qu'il n'y ait plus de
+   doublons : c'est ce qui empêchera la fuite si `--variant all` est utilisé.
+6. `--mode copy` (défaut) : de vrais fichiers, pas des liens. Le split est
+   autonome et survit à une archive vers Colab. `--mode symlink` reste
+   disponible pour économiser ~600 Mo en local.
+7. Écrit `data/dataset/split_manifest.json` : `{id: split}`, variante, ratios,
+   seed, comptages. Le split devient auditable et rejouable.
+8. Affiche la distribution des classes par split, en instances et en %.
 
 `data/dataset/` est purgé au préalable : les 120 images synthétiques qui s'y
 trouvent ont été générées avec l'ancien mapping de classes et leurs indices sont
 faux.
+
+### Purge de la variante `quantized`
+
+Étape **séparée et postérieure**, jamais faite par le split lui-même :
+
+```
+python -m data.prepare_selfdriving --purge-quantized --src "data/Self Driving Car/export"
+```
+
+Supprime les 29 600 fichiers `hex32` (~600 Mo). Refuse de s'exécuter si
+`data/dataset/split_manifest.json` est absent ou si ses comptages ne
+correspondent pas à ce qui est sur le disque : la source n'est effacée qu'une
+fois le split vérifié, sinon il faut re-télécharger 1,2 Go.
+
+Empreinte disque : 1,2 Go → 1,8 Go après la copie → 1,2 Go après la purge. Le
+dossier `export/` entier peut ensuite être supprimé à la main (600 Mo), le split
+ne le référence plus en mode `copy`.
 
 ### `data/download_data.py`
 
@@ -317,7 +389,7 @@ l'AP intègre sur tous les seuils.
 `n_gt` par classe est exposé délibérément : sans lui, un `AP/trafficLight-YellowLeft`
 de 0,00 se lit comme un échec du modèle alors qu'il porte sur ~4 boîtes.
 
-**Coût.** Décoder puis NMS sur 4 500 images de val à chaque epoch est lourd.
+**Coût.** Décoder puis NMS sur 2 250 images de val à chaque epoch est lourd.
 `cfg.eval_max_images` sous-échantillonne — sous-ensemble **fixe** (les N premiers
 après un tri déterministe), pas retiré à chaque epoch, sinon les courbes sont
 bruitées par le changement d'échantillon. La mAP complète est calculée une fois
