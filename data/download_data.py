@@ -1,24 +1,28 @@
 """Prepare un dataset de detection MULTI-CLASSES au format YOLO dans data/dataset/.
 
-Deux sources (fourni, rien a completer ici) :
-  --source synthetic : images synthetiques (une couleur/forme par classe) + labels exacts.
-                       Hors-ligne, deterministe. Valide la pipeline.
-  --source bdd       : BDD100K (Berkeley DeepDrive), vraies scenes de conduite,
-                       telecharge via kagglehub (dataset Kaggle solesensei_bdd100k).
-                       Sous-ensemble stratifie proportionnel (--max-train/--max-val).
-                       C'est le choix pour de bons resultats.
+Deux sources :
+    --source synthetic : images synthetiques (une couleur/forme par classe) +
+                         labels exacts. Hors-ligne, deterministe. Valide la
+                         pipeline avant de brancher un vrai dataset.
+    --source bdd       : BDD100K (Berkeley DeepDrive), telecharge via kagglehub.
+                         Sous-ensemble stratifie proportionnel (voir make_from_bdd).
 
-Les sources mappent leurs categories vers config.CLASSES (par NOM) et ignorent
+Les sources mappent leurs categories vers config.CLASSES (par nom) et ignorent
 les objets/classes non gardes.
 
 Format produit :
-  data/dataset/images/{train,val}/*.jpg
-  data/dataset/labels/{train,val}/*.txt   # lignes "<classe> cx cy w h" normalisees [0,1]
+    data/dataset/images/{train,val}/*.jpg
+    data/dataset/labels/{train,val}/*.txt   # "<classe> cx cy w h" normalises [0,1]
 """
 
 import argparse
+import glob
+import json
 import os
 import random
+import shutil
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageDraw
 
@@ -27,8 +31,10 @@ from config import CLASSES
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "dataset")
 
+Box = tuple[int, float, float, float, float]  # (classe, cx, cy, w, h) normalises
 
-def _dirs():
+
+def _dirs() -> dict[str, tuple[str, str]]:
     paths = {}
     for split in ("train", "val"):
         img_dir = os.path.join(ROOT, "images", split)
@@ -39,10 +45,9 @@ def _dirs():
     return paths
 
 
-def _write_label(lbl_path, boxes):
-    """boxes : liste de (classe:int, cx, cy, w, h) normalises."""
+def _write_label(lbl_path: str, boxes: list[Box]) -> None:
     with open(lbl_path, "w") as f:
-        for (cls, cx, cy, w, h) in boxes:
+        for cls, cx, cy, w, h in boxes:
             f.write(f"{cls} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}\n")
 
 
@@ -62,7 +67,7 @@ CLASS_STYLE = {
 }
 
 
-def make_synthetic(n_total=400, size=416, seed=0):
+def make_synthetic(n_total: int = 400, size: int = 416, seed: int = 0) -> None:
     random.seed(seed)
     paths = _dirs()
     n_val = max(1, n_total // 5)
@@ -76,7 +81,7 @@ def make_synthetic(n_total=400, size=416, seed=0):
         d = ImageDraw.Draw(img)
         d.rectangle([0, 0, size, int(size * 0.35)], fill=(150, 180, 210))  # ciel
 
-        boxes = []
+        boxes: list[Box] = []
         for _ in range(random.randint(1, 5)):
             name = random.choice(usable)
             st = CLASS_STYLE[name]
@@ -113,10 +118,34 @@ BDD_TO_OURS = {
 }
 
 
-def make_from_bdd(bdd_dir, max_train=8000, max_val=2000, size=416, workers=8, seed=0):
+def _find_one(bdd_dir: str, pattern: str, what: str) -> str:
+    hits = glob.glob(os.path.join(bdd_dir, "**", pattern), recursive=True)
+    if not hits:
+        raise FileNotFoundError(f"{what} introuvable ({pattern}) sous {bdd_dir}")
+    return hits[0]
+
+
+def _class_pct(items: list[tuple[str, list[Box]]]) -> list[float]:
+    """% d'instances par classe sur une liste de (chemin_image, boites)."""
+    counts = [0] * len(CLASSES)
+    for _, boxes in items:
+        for cls, *_ in boxes:
+            counts[cls] += 1
+    total = max(sum(counts), 1)
+    return [100.0 * v / total for v in counts]
+
+
+def make_from_bdd(
+    bdd_dir: str,
+    max_train: int = 8000,
+    max_val: int = 2000,
+    size: int = 416,
+    workers: int = 8,
+    seed: int = 0,
+) -> None:
     """Convertit un sous-ensemble STRATIFIE de BDD100K vers notre format YOLO.
 
-    Attend sous `bdd_dir` (recherche recursive, peu importe l'arborescence exacte) :
+    Attend sous `bdd_dir` (recherche recursive) :
         bdd100k_labels_images_train.json / bdd100k_labels_images_val.json
         images/100k/train/*.jpg          / images/100k/val/*.jpg
 
@@ -126,52 +155,31 @@ def make_from_bdd(bdd_dir, max_train=8000, max_val=2000, size=416, workers=8, se
     du set complet, sans biais d'ordre du JSON (sequences video voisines).
     Tirage deterministe via `seed`. data/dataset/ est purge avant conversion.
     """
-    import glob
-    import json
-    import shutil
-    from collections import deque
-    from concurrent.futures import ThreadPoolExecutor
-
-    def find_one(pattern, what):
-        hits = glob.glob(os.path.join(bdd_dir, "**", pattern), recursive=True)
-        if not hits:
-            raise FileNotFoundError(f"{what} introuvable ({pattern}) sous {bdd_dir}")
-        return hits[0]
-
     shutil.rmtree(ROOT, ignore_errors=True)  # garantit un dataset 100 % BDD
     paths = _dirs()
     rng = random.Random(seed)
 
-    def resize_save(src_path, out_path):
+    def resize_save(src_path: str, out_path: str) -> None:
         Image.open(src_path).convert("RGB").resize((size, size)).save(out_path, quality=90)
 
-    def class_pct(items):
-        """% d'instances par classe sur une liste de (src, boxes)."""
-        n = [0] * len(CLASSES)
-        for _, boxes in items:
-            for cls, *_ in boxes:
-                n[cls] += 1
-        total = max(sum(n), 1)
-        return [100.0 * v / total for v in n]
-
     for split, quota in (("train", max_train), ("val", max_val)):
-        lbl_json = find_one(f"bdd100k_labels_images_{split}.json", f"labels {split}")
-        img_root = os.path.dirname(find_one(os.path.join("images", "100k", split, "*.jpg"),
-                                            f"images {split}"))
+        lbl_json = _find_one(bdd_dir, f"bdd100k_labels_images_{split}.json", f"labels {split}")
+        img_root = os.path.dirname(_find_one(bdd_dir, os.path.join("images", "100k", split, "*.jpg"),
+                                             f"images {split}"))
         img_dir, lbl_dir = paths[split]
 
         with open(lbl_json) as f:
             entries = json.load(f)
 
         # --- Passe 1 : indexer les images utiles (boites normalisees) ---
-        usable = []  # liste de (chemin_image, [(cls, cx, cy, w, h), ...])
+        usable: list[tuple[str, list[Box]]] = []
         for entry in entries:
             src = os.path.join(img_root, entry["name"])
             if not os.path.exists(src):
                 continue  # image absente (ex. archive partielle)
             with Image.open(src) as im:
                 W, H = im.size  # lecture d'en-tete seulement, pas de decode
-            boxes = []
+            boxes: list[Box] = []
             for obj in entry.get("labels", []):
                 our_name = BDD_TO_OURS.get(obj.get("category"))
                 if our_name is None or "box2d" not in obj:
@@ -187,7 +195,7 @@ def make_from_bdd(bdd_dir, max_train=8000, max_val=2000, size=416, workers=8, se
         if len(usable) <= quota:
             sample = list(usable)
         else:
-            strata = {}  # combinaison de classes presentes -> images
+            strata: dict[frozenset, list[tuple[str, list[Box]]]] = {}
             for item in usable:
                 key = frozenset(cls for cls, *_ in item[1])
                 strata.setdefault(key, []).append(item)
@@ -195,7 +203,7 @@ def make_from_bdd(bdd_dir, max_train=8000, max_val=2000, size=416, workers=8, se
             for group in strata.values():
                 k = round(len(group) * quota / len(usable))
                 sample.extend(rng.sample(group, min(k, len(group))))
-            if len(sample) > quota:      # corrige les arrondis
+            if len(sample) > quota:  # corrige les arrondis
                 sample = rng.sample(sample, quota)
             elif len(sample) < quota:
                 chosen = {src for src, _ in sample}
@@ -205,7 +213,7 @@ def make_from_bdd(bdd_dir, max_train=8000, max_val=2000, size=416, workers=8, se
 
         print(f"[bdd] {split}: {len(sample)}/{len(usable)} images "
               f"(distribution instances complet -> subset)")
-        for name, full, sub in zip(CLASSES, class_pct(usable), class_pct(sample)):
+        for name, full, sub in zip(CLASSES, _class_pct(usable), _class_pct(sample)):
             if full or sub:
                 print(f"    {name:14s} {full:5.1f}% -> {sub:5.1f}%")
 
@@ -213,8 +221,7 @@ def make_from_bdd(bdd_dir, max_train=8000, max_val=2000, size=416, workers=8, se
         pending = deque()
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for kept, (src, boxes) in enumerate(sample):
-                pending.append(pool.submit(resize_save, src,
-                                           os.path.join(img_dir, f"{kept:06d}.jpg")))
+                pending.append(pool.submit(resize_save, src, os.path.join(img_dir, f"{kept:06d}.jpg")))
                 _write_label(os.path.join(lbl_dir, f"{kept:06d}.txt"), boxes)
                 while len(pending) > workers * 4:
                     pending.popleft().result()
@@ -224,7 +231,7 @@ def make_from_bdd(bdd_dir, max_train=8000, max_val=2000, size=416, workers=8, se
     print(f"[bdd] {len(CLASSES)} classes -> {ROOT}")
 
 
-def main():
+def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--source", choices=["synthetic", "bdd"], default="synthetic")
     p.add_argument("--n", type=int, default=400, help="nb d'images (synthetic)")

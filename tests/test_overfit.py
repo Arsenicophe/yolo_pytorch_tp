@@ -1,15 +1,14 @@
-"""Test capstone : si TOUT est correct (modele + loss + cible), le reseau doit
+"""Test capstone : si tout est correct (modele + loss + cible), le reseau doit
 pouvoir sur-apprendre un mini-batch fixe -> la loss chute nettement.
 
-Un peu lent (entrainement reel sur CPU). Lance seul si besoin :
+Entrainement reel (backbone pretrained gele). Lance seul si besoin :
     pytest -q tests/test_overfit.py
 """
 
 import torch
 
-from config import IMG_SIZE, S, B, C
+from config import IMG_SIZE
 from data.dataset import build_targets
-from model.backbone import Backbone
 from model.detector import TinyYOLO
 from yolo.loss import YoloLoss
 
@@ -22,7 +21,7 @@ def test_overfit_one_batch():
         build_targets(torch.tensor([[0.0, 0.3, 0.7, 0.1, 0.15]])),
     ])
 
-    model = TinyYOLO(backbone=Backbone())  # scratch : test hors-ligne
+    model = TinyYOLO()
     criterion = YoloLoss()
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
 

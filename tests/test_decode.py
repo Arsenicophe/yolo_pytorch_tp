@@ -28,4 +28,5 @@ def test_decode_zero_input_values():
     assert torch.allclose(boxes[0, 1, 2, 0, 1], torch.tensor(1.5 / S), atol=1e-5)
 
     assert torch.allclose(conf, torch.full_like(conf, 0.5), atol=1e-5)
-    assert torch.allclose(cls, torch.full_like(cls, 0.5), atol=1e-5)
+    # logits de classe tous a 0 -> softmax uniforme sur les C classes
+    assert torch.allclose(cls, torch.full_like(cls, 1.0 / C), atol=1e-5)

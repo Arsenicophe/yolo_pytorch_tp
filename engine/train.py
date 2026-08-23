@@ -1,9 +1,4 @@
-"""Boucle d'entrainement.
-
-Fourni : dataloaders, optimizer, sauvegarde du meilleur checkpoint, affichage.
-A completer : le coeur d'un pas d'entrainement (forward -> loss -> backward -> step)
-et le calcul de la loss de validation.
-"""
+"""Boucle d'entrainement : dataloaders, forward/loss/backward/step, checkpoint."""
 
 import os
 
@@ -11,7 +6,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from config import BATCH_SIZE, LR, EPOCHS, DEVICE
+from config import BATCH_SIZE, DEVICE, EPOCHS, LR
 from data.dataset import YoloDataset
 from model.detector import TinyYOLO
 from yolo.loss import YoloLoss
@@ -20,7 +15,13 @@ CKPT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
                         "model", "checkpoints")
 
 
-def train_one_epoch(model, loader, criterion, optimizer, device):
+def train_one_epoch(
+    model: torch.nn.Module,
+    loader: DataLoader,
+    criterion: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    device: str,
+) -> float:
     model.train()
     running = 0.0
     for images, targets in tqdm(loader, leave=False):
@@ -39,29 +40,30 @@ def train_one_epoch(model, loader, criterion, optimizer, device):
 
 
 @torch.no_grad()
-def evaluate(model, loader, criterion, device):
+def evaluate(
+    model: torch.nn.Module,
+    loader: DataLoader,
+    criterion: torch.nn.Module,
+    device: str,
+) -> float:
     model.eval()
     running = 0.0
     for images, targets in loader:
         images = images.to(device)
         targets = targets.to(device)
-        pred = model(images)
-        loss = criterion(pred, targets)
+        loss = criterion(model(images), targets)
         running += loss.item() * images.size(0)
     return running / len(loader.dataset)
 
 
-def main():
+def main() -> None:
     device = DEVICE
-    train_ds = YoloDataset("train")
-    val_ds = YoloDataset("val")
-    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=2)
-    val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=2)
+    train_loader = DataLoader(YoloDataset("train"), batch_size=BATCH_SIZE, shuffle=True, num_workers=2)
+    val_loader = DataLoader(YoloDataset("val"), batch_size=BATCH_SIZE, shuffle=False, num_workers=2)
 
     model = TinyYOLO().to(device)
     criterion = YoloLoss()
-    # n'optimise que les parametres entrainables (backbone gele -> exclu)
-    params = [p for p in model.parameters() if p.requires_grad]
+    params = [p for p in model.parameters() if p.requires_grad]  # backbone gele -> exclu
     optimizer = torch.optim.Adam(params, lr=LR)
 
     os.makedirs(CKPT_DIR, exist_ok=True)

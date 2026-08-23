@@ -1,16 +1,8 @@
-import pytest
 import torch
 
-from config import IMG_SIZE, S, B, C
-from model.backbone import Backbone
+from config import B, C, IMG_SIZE, S
+from model.backbone import BackbonePretrained
 from model.detector import TinyYOLO, reorg
-
-
-def test_backbone_returns_fine_and_coarse():
-    x = torch.randn(2, 3, IMG_SIZE, IMG_SIZE)
-    fine, coarse = Backbone()(x)
-    assert fine.shape == (2, 256, 2 * S, 2 * S)   # ÷16 -> 26x26
-    assert coarse.shape == (2, 512, S, S)         # ÷32 -> 13x13
 
 
 def test_reorg_shape_and_value_preserving():
@@ -23,20 +15,16 @@ def test_reorg_shape_and_value_preserving():
     assert torch.equal(torch.sort(x.flatten()).values, torch.sort(y.flatten()).values)
 
 
-def test_detector_shape():
-    # backbone 'scratch' explicite -> test hors-ligne, sans torchvision
-    x = torch.randn(2, 3, IMG_SIZE, IMG_SIZE)
-    out = TinyYOLO(backbone=Backbone())(x)
-    assert out.shape == (2, B * (5 + C), S, S)
-
-
 def test_pretrained_backbone_shape():
-    # ne s'execute que si torchvision est dispo (Colab) ; sinon test saute
-    pytest.importorskip("torchvision")
-    from model.backbone import BackbonePretrained
     bb = BackbonePretrained(freeze=True)
     x = torch.randn(2, 3, IMG_SIZE, IMG_SIZE)
     fine, coarse = bb(x)
     assert fine.shape == (2, 256, 2 * S, 2 * S)
     assert coarse.shape == (2, 512, S, S)
     assert all(not p.requires_grad for p in bb.parameters())
+
+
+def test_detector_shape():
+    x = torch.randn(2, 3, IMG_SIZE, IMG_SIZE)
+    out = TinyYOLO()(x)
+    assert out.shape == (2, B * (5 + C), S, S)
