@@ -1,0 +1,65 @@
+name: base
+seed: 0
+
+classes:
+  - biker
+  - car
+  - pedestrian
+  - trafficLight
+  - trafficLight-Green
+  - trafficLight-GreenLeft
+  - trafficLight-Red
+  - trafficLight-RedLeft
+  - trafficLight-Yellow
+  - trafficLight-YellowLeft
+  - truck
+img_size: 512
+s: 16
+b: 5
+# k-means IoU sur les 97 942 boites du dataset (avg IoU 0.606 contre 0.356 pour VOC)
+anchors:
+  - [0.42, 0.88]
+  - [1.03, 1.43]
+  - [1.97, 2.36]
+  - [3.29, 4.58]
+  - [5.82, 8.10]
+
+freeze_backbone: true
+unfreeze_epoch: 3
+unfreeze_layers: [layer3, layer4]
+backbone_lr_mult: 0.1
+
+batch_size: 16
+lr: 1.0e-3
+weight_decay: 0.0
+epochs: 10
+num_workers: 2
+device: null
+
+scheduler: cosine
+warmup_epochs: 1
+lr_min: 1.0e-5
+step_size: 10
+gamma: 0.1
+plateau_patience: 3
+
+lambda_coord: 5.0
+lambda_obj: 1.0
+lambda_noobj: 0.5
+lambda_class: 1.0
+ignore_iou: 0.6
+
+score_threshold: 0.3
+iou_threshold: 0.5
+max_boxes: 50
+
+eval_score_threshold: 0.001
+eval_max_boxes: 100
+
+hflip: 0.5
+color_jitter: 0.2
+
+map_iou: 0.5
+eval_max_images: 1000
+eval_every: 1
+log_images_every: 5
