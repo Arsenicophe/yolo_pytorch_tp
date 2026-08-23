@@ -191,6 +191,9 @@ class Config:
 
     # backbone
     freeze_backbone: bool = True
+    unfreeze_epoch: int | None = 3   # None -> gele tout du long
+    unfreeze_layers: tuple[str, ...] = ("layer3", "layer4")
+    backbone_lr_mult: float = 0.1
 
     # entraînement
     batch_size: int = 16
@@ -361,16 +364,41 @@ __getitem__ -> (image, target, labels)
 yolo_collate(batch) -> (images, targets, list[labels])
 ```
 
-Le troisième élément est nécessaire : `build_targets` perd des boîtes (deux
-objets sur la même cellule et le même anchor → le second est écrasé). Mesurer la
-mAP contre le tenseur `target` reviendrait à la mesurer contre une vérité terrain
-déjà corrompue. `labels` est de longueur variable, d'où le `collate_fn` qui le
-garde en liste plutôt que de l'empiler.
+Le troisième élément est nécessaire : `build_targets` peut encore perdre des
+boîtes, et mesurer la mAP contre le tenseur `target` reviendrait à la mesurer
+contre une vérité terrain amputée. `labels` est de longueur variable, d'où le
+`collate_fn` qui le garde en liste plutôt que de l'empiler.
 
-`build_targets(labels, cfg)` corrige le bug d'encodage :
+`build_targets(labels, cfg)` corrige deux choses.
+
+**a) L'encodage de la classe :**
 
 ```python
 target[i, j, a, 5 + cls] = 1.0     # au lieu de target[i, j, a, 5] = cls
+```
+
+**b) Le repli sur l'anchor libre suivant.** La règle actuelle — un seul objet par
+couple (cellule, anchor), les suivants jetés en silence — coûte très cher sur ce
+dataset. Mesuré sur les 97 942 boîtes à `S=16` avec les anchors k-means :
+
+| règle | boîtes perdues | plafond de rappel |
+|---|---:|---:|
+| actuelle | 15 497 (15,8 %) | 84,2 % |
+| **repli sur l'anchor libre suivant** | **44 (0,0 %)** | **100 %** |
+
+Par classe, la règle actuelle perdait 29,0 % des `pedestrian`, 22,9 % des
+`trafficLight-Green`, 13,0 % des `car`. Aucun réglage d'entraînement n'aurait pu
+récupérer ces objets : ils n'atteignaient jamais la cible, et pire, leur anchor
+était compté dans le masque `noobj` — le modèle était donc activement entraîné à
+ne pas les voir.
+
+```python
+order = wh_iou(box_wh, anchors).argsort(descending=True)   # anchors du meilleur au pire
+for a in order:
+    if target[i, j, a, 4] == 0:
+        ...  # encode ici
+        break
+# aucun anchor libre dans la cellule -> la boite est perdue (44 cas sur 97 942)
 ```
 
 ### Augmentation
@@ -404,6 +432,54 @@ pas tant que le bug d'encodage n'est pas corrigé.
 
 `tests/test_loss.py` est mis à jour : la somme des quatre termes doit égaler le
 total à `1e-5` près.
+
+### Dégel progressif du backbone
+
+Geler resnet18 en entier est la pratique standard en **classification**, beaucoup
+moins en **détection** sur un domaine éloigné d'ImageNet. Les features viennent
+d'un réseau entraîné sur des objets centrés en gros plan ; on lui demande de
+localiser des feux tricolores de 15 px dans une scène de conduite. La tête ne
+peut pas compenser des features jamais adaptées à la tâche — c'est le plafond
+principal sur la mAP.
+
+Schéma retenu : geler pendant `unfreeze_epoch` epochs (la tête, initialisée au
+hasard, se stabilise sans détruire le backbone par des gradients énormes), puis
+dégeler `layer3` et `layer4` avec un LR multiplié par `backbone_lr_mult`.
+
+Mécanique :
+
+- L'optimiseur est construit dès le départ avec **deux groupes de paramètres** —
+  tête à `lr`, backbone à `lr * backbone_lr_mult`. Les paramètres gelés ont
+  `requires_grad=False`, donc `grad=None`, et Adam les ignore. Pas besoin de
+  reconstruire l'optimiseur en cours de route, ce qui perdrait ses moments.
+- Au dégel : `requires_grad=True` sur les couches listées, **et**
+  `backbone.set_frozen(False)` pour que les BatchNorm repassent en mode `train`
+  et reprennent la mise à jour de leurs statistiques. Oublier ce second point est
+  l'erreur classique : les poids se dégèlent, mais les BN restent figées sur les
+  statistiques d'ImageNet.
+- Le scheduler agit sur les deux groupes ; le ratio `backbone_lr_mult` est
+  préservé puisque `CosineAnnealingLR` multiplie chaque `initial_lr`.
+
+`unfreeze_epoch: null` reproduit le comportement actuel, ce qui en fait une
+expérience comparable en une ligne de YAML.
+
+Prérequis : la correction de `model/backbone.py` (§9). Aujourd'hui le
+`@torch.no_grad()` sur `forward` bloque tout gradient, donc `freeze_backbone:
+false` ne dégèlerait rien — en silence.
+
+### Reproductibilité
+
+`cfg.seed` existe mais n'est utilisé nulle part aujourd'hui. Pour du tuning
+d'hyperparamètres c'est disqualifiant : si deux runs diffèrent par le bruit
+d'initialisation et l'ordre des batches, un écart de mAP ne peut pas être
+attribué à l'hyperparamètre qu'on teste.
+
+`seed_everything(cfg.seed)` au démarrage : `random`, `numpy`, `torch`,
+`torch.cuda`, plus un `generator` explicite sur le `DataLoader` et un
+`worker_init_fn` qui sème chaque worker à `cfg.seed + worker_id`. Le
+non-déterminisme cuDNN restant est accepté (le rendre strict coûte trop en
+vitesse) et signalé dans le README : deux runs identiques peuvent différer de
+quelques millièmes de mAP, pas plus.
 
 ## 5. `engine/metrics.py`
 
@@ -518,6 +594,7 @@ dernière epoch est toujours évaluée, quel que soit `eval_every`.
 |---|---|
 | `data/dataset.py:58` | `target[i,j,a,5+cls] = 1.0` — débloque la classification |
 | `model/backbone.py:47` | `@torch.no_grad()` retiré du décorateur ; `torch.no_grad()` appliqué à l'intérieur de `forward` seulement si `self.frozen`. Le gain mémoire est conservé et `freeze_backbone: false` redevient fonctionnel au lieu d'échouer en silence |
+| `yolo/nms.py` | **NMS par classe** : `torchvision.ops.batched_nms(boxes, scores, classes, iou_thr)` au lieu de `nms(boxes, scores, iou_thr)`. La version actuelle est class-agnostic — deux boîtes de classes différentes qui se recouvrent à plus de `iou_thr` (une voiture derrière un camion, un piéton devant une voiture) et l'une des deux est supprimée |
 | `yolo/nms.py` | boîtes clampées dans `[0,1]` avant mise à l'échelle image ; plus de `boxes[:, [0,2]] *= width` in-place |
 | `.gitignore` | `data/Self Driving Car/`, `runs/` |
 | `notebooks/01_train_colab.ipynb` | cellule 14 : `sorted(glob.glob(...))[]` → `[0]` (SyntaxError) ; notebook réécrit pour le nouveau CLI, `%tensorboard`, split test |
@@ -544,6 +621,11 @@ Nouveaux :
 - `test_kmeans_anchors.py` — sur des boîtes synthétiques groupées en `k` amas
   connus, les centres retrouvés sont ceux attendus ; l'avg IoU des anchors
   k-means est supérieure à celle d'un jeu arbitraire ; même seed → même sortie.
+- `test_nms.py` (étendu) — deux boîtes superposées de **classes différentes**
+  survivent toutes les deux ; deux boîtes superposées de même classe → une seule.
+- `test_backbone.py` — `unfreeze_epoch` atteint : les paramètres de `layer3`/`layer4`
+  ont `requires_grad=True` et reçoivent un gradient non nul ; les BatchNorm de ces
+  couches sont repassées en mode `train` ; `stem`/`layer1`/`layer2` restent gelés.
 
 Mis à jour : tous les tests existants pour la signature `cfg` ;
 `test_dataset.py::test_build_targets_single_box` (échoue actuellement) ;
@@ -557,7 +639,7 @@ Mis à jour : tous les tests existants pour la signature `cfg` ;
 | **P1** | `Config` + refactor de l'injection + `test_config` | Tout le reste prend `cfg` en paramètre |
 | **P2** | `prepare_selfdriving` + `kmeans_anchors` + `YoloDataset` + augmentation | Fournit les vraies données, le split test et les anchors mesurés |
 | **P3** | `engine/metrics.py` + décomposition de la loss | Nécessite P2 pour être validé sur du réel |
-| **P4** | Scheduler + `tracking.py` + boucle d'entraînement | Consomme P3 pour la sélection de checkpoint |
+| **P4** | Scheduler + dégel du backbone + seeding + `tracking.py` + boucle | Consomme P3 pour la sélection de checkpoint |
 | **P5** | README + notebook | Documente l'état final |
 
 ## Hors périmètre
