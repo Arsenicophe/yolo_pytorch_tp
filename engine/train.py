@@ -7,7 +7,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from config import BATCH_SIZE, DEVICE, EPOCHS, LR, Config
-from data.dataset import YoloDataset
+from data.dataset import YoloDataset, yolo_collate
 from model.detector import TinyYOLO
 from yolo.loss import YoloLoss
 
@@ -24,13 +24,13 @@ def train_one_epoch(
 ) -> float:
     model.train()
     running = 0.0
-    for images, targets in tqdm(loader, leave=False):
+    for images, targets, _ in tqdm(loader, leave=False):
         images = images.to(device)
         targets = targets.to(device)
 
         optimizer.zero_grad()
         pred = model(images)
-        loss = criterion(pred, targets)
+        loss, _ = criterion(pred, targets)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)  # stabilise l'entrainement
         optimizer.step()
@@ -48,25 +48,28 @@ def evaluate(
 ) -> float:
     model.eval()
     running = 0.0
-    for images, targets in loader:
+    for images, targets, _ in loader:
         images = images.to(device)
         targets = targets.to(device)
-        loss = criterion(model(images), targets)
+        loss, _ = criterion(model(images), targets)
         running += loss.item() * images.size(0)
     return running / len(loader.dataset)
 
 
 def main() -> None:
     device = DEVICE
+    cfg = Config()
     train_loader = DataLoader(
-        YoloDataset("train", Config()), batch_size=BATCH_SIZE, shuffle=True, num_workers=2
+        YoloDataset("train", cfg), batch_size=BATCH_SIZE, shuffle=True, num_workers=2,
+        collate_fn=yolo_collate,
     )
     val_loader = DataLoader(
-        YoloDataset("val", Config()), batch_size=BATCH_SIZE, shuffle=False, num_workers=2
+        YoloDataset("val", cfg), batch_size=BATCH_SIZE, shuffle=False, num_workers=2,
+        collate_fn=yolo_collate,
     )
 
-    model = TinyYOLO(Config()).to(device)
-    criterion = YoloLoss()
+    model = TinyYOLO(cfg).to(device)
+    criterion = YoloLoss(cfg)
     params = [p for p in model.parameters() if p.requires_grad]  # backbone gele -> exclu
     optimizer = torch.optim.Adam(params, lr=LR)
 

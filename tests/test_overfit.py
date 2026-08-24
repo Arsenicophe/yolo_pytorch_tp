@@ -23,14 +23,14 @@ def test_overfit_one_batch():
     ])
 
     model = TinyYOLO(cfg)
-    criterion = YoloLoss()
+    criterion = YoloLoss(cfg)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
 
     model.train()
     first = None
     for step in range(120):
         opt.zero_grad()
-        loss = criterion(model(images), targets)
+        loss, _ = criterion(model(images), targets)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)  # stabilise le reseau profond
         opt.step()
