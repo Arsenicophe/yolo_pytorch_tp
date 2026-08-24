@@ -10,10 +10,11 @@ amputee.
 
 import glob
 import os
+import random
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageEnhance
 from torch.utils.data import Dataset
 
 from config import Config
@@ -76,6 +77,33 @@ def build_targets(labels: torch.Tensor, cfg: Config) -> torch.Tensor:
     return target
 
 
+def augment_sample(
+    image: Image.Image,
+    labels: torch.Tensor,
+    cfg: Config,
+    rng: random.Random,
+) -> tuple[Image.Image, torch.Tensor]:
+    """Augmentation d'entrainement : flip horizontal + jitter couleur.
+
+    Le flip est legitime sur ce dataset : aucune classe n'est chirale
+    (GreenLeft / RedLeft designent la fleche affichee par le feu, pas une
+    orientation dans l'image), donc cx -> 1 - cx suffit, sans remap de classe.
+    Le jitter ne touche que les pixels : les boites sont renvoyees telles quelles.
+    """
+    if rng.random() < cfg.hflip:
+        image = image.transpose(Image.FLIP_LEFT_RIGHT)
+        if labels.numel():
+            labels = labels.clone()
+            labels[:, 1] = 1.0 - labels[:, 1]
+
+    if cfg.color_jitter > 0:
+        amount = cfg.color_jitter
+        for enhancer in (ImageEnhance.Brightness, ImageEnhance.Contrast, ImageEnhance.Color):
+            image = enhancer(image).enhance(rng.uniform(1 - amount, 1 + amount))
+
+    return image, labels
+
+
 def yolo_collate(
     batch: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
 ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
@@ -116,6 +144,13 @@ class YoloDataset(Dataset):
         size = self.cfg.img_size
         image = Image.open(img_path).convert("RGB").resize((size, size))
         labels = _load_labels(os.path.join(self.lbl_dir, name + ".txt"))
+
+        if self.augment:
+            # semee par (seed, idx) : reproductible, et deux workers ne tirent
+            # pas la meme sequence
+            image, labels = augment_sample(
+                image, labels, self.cfg, random.Random((self.cfg.seed, idx).__hash__())
+            )
 
         # np.array() copie -> tenseur inscriptible, evite le warning torch
         tensor = torch.from_numpy(np.array(image)).permute(2, 0, 1).float() / 255.0
