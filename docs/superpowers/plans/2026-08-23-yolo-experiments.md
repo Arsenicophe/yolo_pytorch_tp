@@ -1530,7 +1530,9 @@ def test_build_targets_encodes_one_box():
     i = j = int(0.5 * s)
     a = int(target[i, j, :, 4].argmax())
 
-    assert torch.allclose(target[i, j, a, 0:2], torch.tensor([0.5, 0.5]), atol=1e-5)
+    # s=16 est pair, donc int(0.5*16) == 8 pile et l'offset dans la cellule est nul.
+    # (a s=19, int(0.5*19) == 9 et l'offset valait 0.5 : valeur de l'ancien test.)
+    assert torch.allclose(target[i, j, a, 0:2], torch.tensor([0.0, 0.0]), atol=1e-5)
     assert torch.allclose(target[i, j, a, 2:4], torch.tensor([0.2 * s, 0.2 * s]), atol=1e-5)
     assert target[i, j, a, 4].item() == 1.0
     # one-hot sur la classe 1, et rien ailleurs
