@@ -36,8 +36,7 @@ def box_iou(boxes1: torch.Tensor,
     b = boxes2.unsqueeze(-3)  # (..., 1, M, 4)
     inter = _intersection_area(a, b)
     union = _area(a) + _area(b) - inter
-    # Boites identiques (meme degenerees) ont IoU=1, sinon utiliser union
-    return torch.where(union > 0, inter / union, torch.ones_like(inter))
+    return inter / union.clamp(min=1e-9)
 
 
 def box_iou_pairwise(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -48,8 +47,7 @@ def box_iou_pairwise(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """
     inter = _intersection_area(a, b)
     union = _area(a) + _area(b) - inter
-    # Boites identiques (meme degenerees) ont IoU=1, sinon utiliser union
-    return torch.where(union > 0, inter / union, torch.ones_like(inter))
+    return inter / union.clamp(min=1e-9)
 
 
 def _intersection_area(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

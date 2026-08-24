@@ -58,7 +58,9 @@ def test_box_iou_pairwise_elementwise():
 
 
 def test_box_iou_pairwise_keeps_shape():
-    a = torch.rand(2, 4, 4, 3, 4)
+    # xywh_to_corners garantit x2 > x1. torch.rand() brut produirait des boites
+    # inversees, donc d'aire nulle apres clamp, dont l'auto-IoU vaut 0/0 et non 1.
+    a = xywh_to_corners(torch.rand(2, 4, 4, 3, 4) + 1.0)
     assert box_iou_pairwise(a, a).shape == (2, 4, 4, 3)
     assert torch.allclose(box_iou_pairwise(a, a), torch.ones(2, 4, 4, 3), atol=1e-5)
 
@@ -66,5 +68,18 @@ def test_box_iou_pairwise_keeps_shape():
 def test_disjoint_boxes_give_zero():
     a = torch.tensor([[0., 0., 1., 1.]])
     b = torch.tensor([[5., 5., 6., 6.]])
+    assert box_iou(a, b).item() == 0.0
+    assert box_iou_pairwise(a, b).item() == 0.0
+
+
+def test_degenerate_boxes_never_score_one():
+    """Deux boites d'aire nulle a des endroits differents ne se recouvrent pas.
+
+    Renvoyer 1.0 sur une union nulle recompenserait le reseau pour avoir
+    effondre ses boites : dans la loss, la cible d'objectness vaut l'IoU, donc
+    une boite d'aire nulle obtiendrait la confiance maximale.
+    """
+    a = torch.tensor([[0., 0., 0., 0.]])
+    b = torch.tensor([[5., 5., 5., 5.]])
     assert box_iou(a, b).item() == 0.0
     assert box_iou_pairwise(a, b).item() == 0.0
