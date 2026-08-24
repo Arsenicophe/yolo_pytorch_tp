@@ -7,7 +7,7 @@ Entrainement reel (backbone pretrained gele). Lance seul si besoin :
 
 import torch
 
-from config import IMG_SIZE, Config
+from config import Config
 from data.dataset import build_targets
 from model.detector import TinyYOLO
 from yolo.loss import YoloLoss
@@ -16,7 +16,7 @@ from yolo.loss import YoloLoss
 def test_overfit_one_batch():
     torch.manual_seed(0)
     cfg = Config()
-    images = torch.rand(2, 3, IMG_SIZE, IMG_SIZE)
+    images = torch.rand(2, 3, cfg.img_size, cfg.img_size)
     targets = torch.stack([
         build_targets(torch.tensor([[0.0, 0.5, 0.5, 0.2, 0.2]]), cfg),
         build_targets(torch.tensor([[0.0, 0.3, 0.7, 0.1, 0.15]]), cfg),

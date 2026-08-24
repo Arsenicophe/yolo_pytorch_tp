@@ -208,17 +208,3 @@ def _coerce(key: str, text: str, hint: Any) -> Any:
     if "float" in hint_str:
         return float(text)
     return text
-
-
-# --- Shim de compatibilite, supprime en tache 11 ---------------------------
-# Les modules pas encore migres vers l'injection de cfg lisent encore ces
-# constantes. Ne rien ajouter ici.
-_D = Config()
-IMG_SIZE, S, B, C = _D.img_size, _D.s, _D.b, _D.c
-CLASSES = list(_D.classes)
-ANCHORS = _D.anchors_tensor()
-FREEZE_BACKBONE = _D.freeze_backbone
-BATCH_SIZE, LR, EPOCHS, DEVICE = _D.batch_size, _D.lr, _D.epochs, _D.device
-SCORE_THRESHOLD, IOU_THRESHOLD, MAX_BOXES = _D.score_threshold, _D.iou_threshold, _D.max_boxes
-LAMBDA_COORD, LAMBDA_OBJ = _D.lambda_coord, _D.lambda_obj
-LAMBDA_NOOBJ, LAMBDA_CLASS = _D.lambda_noobj, _D.lambda_class

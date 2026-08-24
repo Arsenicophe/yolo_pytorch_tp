@@ -6,7 +6,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from config import BATCH_SIZE, DEVICE, EPOCHS, LR, Config
+from config import Config
 from data.dataset import YoloDataset, yolo_collate
 from model.detector import TinyYOLO
 from yolo.loss import YoloLoss
@@ -57,25 +57,25 @@ def evaluate(
 
 
 def main() -> None:
-    device = DEVICE
     cfg = Config()
+    device = cfg.device
     train_loader = DataLoader(
-        YoloDataset("train", cfg), batch_size=BATCH_SIZE, shuffle=True, num_workers=2,
+        YoloDataset("train", cfg), batch_size=cfg.batch_size, shuffle=True, num_workers=2,
         collate_fn=yolo_collate,
     )
     val_loader = DataLoader(
-        YoloDataset("val", cfg), batch_size=BATCH_SIZE, shuffle=False, num_workers=2,
+        YoloDataset("val", cfg), batch_size=cfg.batch_size, shuffle=False, num_workers=2,
         collate_fn=yolo_collate,
     )
 
     model = TinyYOLO(cfg).to(device)
     criterion = YoloLoss(cfg)
     params = [p for p in model.parameters() if p.requires_grad]  # backbone gele -> exclu
-    optimizer = torch.optim.Adam(params, lr=LR)
+    optimizer = torch.optim.Adam(params, lr=cfg.lr)
 
     os.makedirs(CKPT_DIR, exist_ok=True)
     best = float("inf")
-    for epoch in range(1, EPOCHS + 1):
+    for epoch in range(1, cfg.epochs + 1):
         tr = train_one_epoch(model, train_loader, criterion, optimizer, device)
         va = evaluate(model, val_loader, criterion, device)
         print(f"epoch {epoch:3d} | train {tr:.4f} | val {va:.4f}")
