@@ -4,7 +4,13 @@ from pathlib import Path
 import pytest
 
 from config import Config
-from data.prepare_selfdriving import index_export, prepare, split_ids, variant
+from data.prepare_selfdriving import (
+    index_export,
+    prepare,
+    purge_quantized,
+    split_ids,
+    variant,
+)
 
 CLASSES = Config().classes
 
@@ -132,3 +138,35 @@ def test_no_base_id_lands_in_two_splits(tmp_path):
         for path in (root / "images" / split).glob("*.jpg"):
             base = manifest["stems"][path.stem]
             assert seen.setdefault(base, split) == split
+
+
+def test_purge_refuses_without_a_manifest(tmp_path):
+    src = _make_export(tmp_path)
+    with pytest.raises(FileNotFoundError, match="split_manifest"):
+        purge_quantized(str(src), root=str(tmp_path / "dataset"))
+    assert len(list(src.glob("*.jpg"))) == 120  # rien n'a ete touche
+
+
+def test_purge_refuses_when_the_manifest_disagrees_with_the_disk(tmp_path):
+    src = _make_export(tmp_path)
+    root = tmp_path / "dataset"
+    prepare(str(src), Config(), root=str(root), mode="copy", seed=0)
+
+    next((root / "images" / "train").glob("*.jpg")).unlink()
+    with pytest.raises(ValueError, match="manifest"):
+        purge_quantized(str(src), root=str(root))
+    assert len(list(src.glob("*.jpg"))) == 120
+
+
+def test_purge_removes_only_the_quantized_variant(tmp_path):
+    src = _make_export(tmp_path)
+    root = tmp_path / "dataset"
+    prepare(str(src), Config(), root=str(root), mode="copy", seed=0)
+
+    removed = purge_quantized(str(src), root=str(root))
+    assert removed == 120  # 60 jpg + 60 txt
+
+    survivors = list(src.glob("*.jpg"))
+    assert len(survivors) == 60
+    assert all(variant(p.stem.split("_jpg.rf.")[1]) == "precise" for p in survivors)
+    assert (src / "_darknet.labels").exists()

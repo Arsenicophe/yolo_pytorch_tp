@@ -42,7 +42,10 @@ class ExportItem(NamedTuple):
 
 def variant(hash_str: str) -> str:
     """Classe un hash Roboflow : 32 hex minuscules -> export quantifie."""
-    if (len(hash_str) == 32 and hash_str.islower()
+    # str.islower() renvoie False sur une chaine sans caractere casse (ex: hash
+    # entierement numerique) : elle serait alors prise pour "precise" a tort.
+    # hash_str == hash_str.lower() est vrai aussi pour un hash tout en chiffres.
+    if (len(hash_str) == 32 and hash_str == hash_str.lower()
             and all(c in "0123456789abcdef" for c in hash_str)):
         return "quantized"
     return "precise"
@@ -239,6 +242,45 @@ def _report(
         print(f"{name:24s} " + "  ".join(cells))
 
 
+def purge_quantized(src: str, root: str = ROOT) -> int:
+    """Supprime definitivement la variante quantifiee de l'export source.
+
+    Refuse de s'executer tant que le split n'est pas verifie : le manifest doit
+    exister et ses comptages correspondre a ce qui est reellement sur le disque.
+    Sans cette garde, une source effacee sur un split rate impose de
+    re-telecharger 1,2 Go.
+    """
+    manifest_path = os.path.join(root, "split_manifest.json")
+    if not os.path.exists(manifest_path):
+        raise FileNotFoundError(
+            f"split_manifest.json introuvable dans {root} : lance d'abord le split, "
+            f"et verifie son resultat, avant de supprimer la source"
+        )
+    with open(manifest_path) as f:
+        manifest = json.load(f)
+
+    for split, expected in manifest["counts"].items():
+        found = len(os.listdir(os.path.join(root, "images", split)))
+        if found != expected:
+            raise ValueError(
+                f"le manifest annonce {expected} images en {split}, le disque en a "
+                f"{found} : le split n'est pas dans l'etat decrit, purge annulee"
+            )
+
+    removed = 0
+    for name in sorted(os.listdir(src)):
+        stem, ext = os.path.splitext(name)
+        if ext not in (".jpg", ".txt"):
+            continue
+        match = STEM_PATTERN.match(stem)
+        if match is not None and variant(match["hash"]) == "quantized":
+            os.remove(os.path.join(src, name))
+            removed += 1
+
+    print(f"[purge] {removed} fichier(s) de la variante quantifiee supprimes de {src}")
+    return removed
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--src", required=True, help="dossier export/ de Roboflow")
@@ -248,7 +290,13 @@ def main() -> None:
     parser.add_argument("--mode", choices=("copy", "symlink"), default="copy")
     parser.add_argument("--variant", choices=("precise", "quantized", "all"),
                         default="precise")
+    parser.add_argument("--purge-quantized", action="store_true",
+                        help="supprime la variante quantifiee (apres un split verifie)")
     args = parser.parse_args()
+
+    if args.purge_quantized:
+        purge_quantized(args.src)
+        return
 
     prepare(args.src, Config.from_yaml(args.config), tuple(args.ratios),
             args.seed, args.mode, args.variant)
