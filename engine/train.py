@@ -6,7 +6,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from config import BATCH_SIZE, DEVICE, EPOCHS, LR
+from config import BATCH_SIZE, DEVICE, EPOCHS, LR, Config
 from data.dataset import YoloDataset
 from model.detector import TinyYOLO
 from yolo.loss import YoloLoss
@@ -61,7 +61,7 @@ def main() -> None:
     train_loader = DataLoader(YoloDataset("train"), batch_size=BATCH_SIZE, shuffle=True, num_workers=2)
     val_loader = DataLoader(YoloDataset("val"), batch_size=BATCH_SIZE, shuffle=False, num_workers=2)
 
-    model = TinyYOLO().to(device)
+    model = TinyYOLO(Config()).to(device)
     criterion = YoloLoss()
     params = [p for p in model.parameters() if p.requires_grad]  # backbone gele -> exclu
     optimizer = torch.optim.Adam(params, lr=LR)

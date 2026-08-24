@@ -18,7 +18,7 @@ from yolo.nms import yolo_eval
 
 
 def load_model(ckpt: str) -> TinyYOLO:
-    model = TinyYOLO().to(DEVICE)
+    model = TinyYOLO(Config()).to(DEVICE)
     model.load_state_dict(torch.load(ckpt, map_location=DEVICE))
     model.eval()
     return model

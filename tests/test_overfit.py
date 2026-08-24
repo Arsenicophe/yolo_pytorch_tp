@@ -7,7 +7,7 @@ Entrainement reel (backbone pretrained gele). Lance seul si besoin :
 
 import torch
 
-from config import IMG_SIZE
+from config import IMG_SIZE, Config
 from data.dataset import build_targets
 from model.detector import TinyYOLO
 from yolo.loss import YoloLoss
@@ -21,7 +21,7 @@ def test_overfit_one_batch():
         build_targets(torch.tensor([[0.0, 0.3, 0.7, 0.1, 0.15]])),
     ])
 
-    model = TinyYOLO()
+    model = TinyYOLO(Config())
     criterion = YoloLoss()
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
 

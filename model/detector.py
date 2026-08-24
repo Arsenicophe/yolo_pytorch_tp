@@ -8,7 +8,7 @@ Sortie brute : (N, B*(5+C), S, S). Pas d'activation finale (voir decode/loss).
 import torch
 import torch.nn as nn
 
-from config import B, C, FREEZE_BACKBONE
+from config import Config
 from model.backbone import BackbonePretrained
 
 
@@ -32,29 +32,24 @@ def reorg(x: torch.Tensor, stride: int = 2) -> torch.Tensor:
     Regroupe chaque bloc `stride x stride` de pixels dans la dimension des
     canaux. Rearrangement sans perte : aucune valeur n'est jetee.
     """
-    N, C, H, W = x.shape
-    x = x.view(N, C, H // stride, stride, W // stride, stride)
+    n, c, h, w = x.shape
+    x = x.view(n, c, h // stride, stride, w // stride, stride)
     x = x.permute(0, 1, 3, 5, 2, 4).contiguous()
-    return x.view(N, C * stride * stride, H // stride, W // stride)
-
-
-def build_backbone() -> BackbonePretrained:
-    return BackbonePretrained(freeze=FREEZE_BACKBONE)
+    return x.view(n, c * stride * stride, h // stride, w // stride)
 
 
 class TinyYOLO(nn.Module):
-    def __init__(self, backbone: nn.Module | None = None) -> None:
+    def __init__(self, cfg: Config, backbone: nn.Module | None = None) -> None:
         super().__init__()
-        self.backbone = backbone if backbone is not None else build_backbone()
+        self.cfg = cfg
+        self.backbone = backbone or BackbonePretrained(freeze=cfg.freeze_backbone)
         # Le backbone renvoie fine (256 canaux) et coarse (512 canaux).
         self.reduce = ConvBlock(256, 64, kernel_size=1)  # compresse la carte fine
         self.neck = ConvBlock(768, 512)  # reorg(64) -> 256 ; +512 coarse = 768
-        self.head = nn.Conv2d(512, B * (5 + C), kernel_size=1)
+        self.head = nn.Conv2d(512, cfg.b * (5 + cfg.c), kernel_size=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x : (N, 3, IMG_SIZE, IMG_SIZE) -> (N, B*(5+C), S, S)."""
-        
         fine, coarse = self.backbone(x)
-        f = reorg(self.reduce(fine), stride=2)
-        x = torch.cat([f, coarse], dim=1)
-        return self.head(self.neck(x))
+        merged = torch.cat([reorg(self.reduce(fine), stride=2), coarse], dim=1)
+        return self.head(self.neck(merged))
