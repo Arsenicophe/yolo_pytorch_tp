@@ -12,14 +12,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from config import ANCHORS, B, LAMBDA_CLASS, LAMBDA_COORD, LAMBDA_NOOBJ, LAMBDA_OBJ
+from config import ANCHORS, B, LAMBDA_CLASS, LAMBDA_COORD, LAMBDA_NOOBJ, LAMBDA_OBJ, Config
 from yolo.decode import reshape_output
 
 
 class YoloLoss(nn.Module):
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """pred : (N, B*(5+C), S, S) brut. target : (N, S, S, B, 5+C)."""
-        pred = reshape_output(pred)  # (N, S, S, B, 5+C)
+        # Config() temporaire : tache 9 fera passer cfg en parametre de YoloLoss.
+        pred = reshape_output(pred, Config())  # (N, S, S, B, 5+C)
         anchors = ANCHORS.to(pred.device).view(1, 1, 1, B, 2)
         N = pred.shape[0]
 

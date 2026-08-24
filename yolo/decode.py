@@ -8,18 +8,30 @@ exclusives par anchor (softmax), coherent avec la CrossEntropyLoss.
 
 import torch
 
-from config import ANCHORS, B, C, S
+from config import Config
 
 
-def reshape_output(pred: torch.Tensor) -> torch.Tensor:
+def reshape_output(pred: torch.Tensor, cfg: Config) -> torch.Tensor:
     """(N, B*(5+C), S, S) -> (N, S, S, B, 5+C)."""
-    N = pred.shape[0]
-    pred = pred.view(N, B, 5 + C, S, S)
+    n = pred.shape[0]
+    pred = pred.view(n, cfg.b, 5 + cfg.c, cfg.s, cfg.s)
     return pred.permute(0, 3, 4, 1, 2).contiguous()
 
 
+def cell_offsets(cfg: Config, device: torch.device | str = "cpu") -> torch.Tensor:
+    """Indices (j, i) de chaque cellule, en forme (1, S, S, 1, 2) prete a diffuser.
+
+    j est la colonne (axe x), i la ligne (axe y) : c'est l'ordre attendu par
+    (cx, cy). Partage entre le decodage et la loss pour eviter deux conventions.
+    """
+    rng = torch.arange(cfg.s, device=device, dtype=torch.float32)
+    j = rng.view(1, cfg.s).expand(cfg.s, cfg.s)
+    i = rng.view(cfg.s, 1).expand(cfg.s, cfg.s)
+    return torch.stack([j, i], dim=-1).view(1, cfg.s, cfg.s, 1, 2)
+
+
 def decode_predictions(
-    pred: torch.Tensor, anchors: torch.Tensor | None = None
+    pred: torch.Tensor, cfg: Config
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Decode les sorties brutes en boites normalisees + scores.
 
@@ -33,27 +45,16 @@ def decode_predictions(
         cx = (sigma(tx) + j) / S,  cy = (sigma(ty) + i) / S
         w  = pw * exp(tw) / S,     h  = ph * exp(th) / S
     """
-    if anchors is None:
-        anchors = ANCHORS
     if pred.dim() == 4:
-        pred = reshape_output(pred)
-    device = pred.device
-    anchors = anchors.to(device)
+        pred = reshape_output(pred, cfg)
 
-    tx, ty, tw, th = pred[..., 0], pred[..., 1], pred[..., 2], pred[..., 3]
-    tobj, tcls = pred[..., 4], pred[..., 5:]
+    anchors = cfg.anchors_tensor(pred.device)
+    offsets = cell_offsets(cfg, pred.device)
 
-    cell_j = torch.arange(S, device=device).view(1, S).expand(S, S)
-    cell_i = torch.arange(S, device=device).view(S, 1).expand(S, S)
-    cell_j = cell_j.unsqueeze(0).unsqueeze(-1)
-    cell_i = cell_i.unsqueeze(0).unsqueeze(-1)
+    xy = (torch.sigmoid(pred[..., 0:2]) + offsets) / cfg.s
+    wh = anchors * torch.exp(pred[..., 2:4]) / cfg.s
+    boxes_xywh = torch.cat([xy, wh], dim=-1)
 
-    bx = (torch.sigmoid(tx) + cell_j) / S
-    by = (torch.sigmoid(ty) + cell_i) / S
-    bw = anchors[:, 0] * torch.exp(tw) / S
-    bh = anchors[:, 1] * torch.exp(th) / S
-    boxes_xywh = torch.stack([bx, by, bw, bh], dim=-1)
-
-    confidence = torch.sigmoid(tobj).unsqueeze(-1)
-    class_probs = torch.softmax(tcls, dim=-1)
+    confidence = torch.sigmoid(pred[..., 4:5])
+    class_probs = torch.softmax(pred[..., 5:], dim=-1)
     return boxes_xywh, confidence, class_probs

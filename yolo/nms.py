@@ -8,7 +8,7 @@ original, en PyTorch. Travaille sur des boites APLATIES (la grille est deja
 import torch
 from torchvision.ops import nms as torchvision_nms
 
-from config import C, IOU_THRESHOLD, MAX_BOXES, SCORE_THRESHOLD
+from config import C, IOU_THRESHOLD, MAX_BOXES, SCORE_THRESHOLD, Config
 from yolo.boxes import xywh_to_corners
 from yolo.decode import decode_predictions
 
@@ -51,7 +51,8 @@ def yolo_eval(
     if pred.dim() == 3:
         pred = pred.unsqueeze(0)
 
-    boxes_xywh, confidence, class_probs = decode_predictions(pred)
+    # Config() temporaire : tache 5 fera passer cfg en parametre de yolo_eval.
+    boxes_xywh, confidence, class_probs = decode_predictions(pred, Config())
     boxes_xywh = boxes_xywh[0].reshape(-1, 4)
     confidence = confidence[0].reshape(-1, 1)
     class_probs = class_probs[0].reshape(-1, C)
