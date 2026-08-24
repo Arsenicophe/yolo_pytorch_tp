@@ -15,13 +15,14 @@ from yolo.loss import YoloLoss
 
 def test_overfit_one_batch():
     torch.manual_seed(0)
+    cfg = Config()
     images = torch.rand(2, 3, IMG_SIZE, IMG_SIZE)
     targets = torch.stack([
-        build_targets(torch.tensor([[0.0, 0.5, 0.5, 0.2, 0.2]])),
-        build_targets(torch.tensor([[0.0, 0.3, 0.7, 0.1, 0.15]])),
+        build_targets(torch.tensor([[0.0, 0.5, 0.5, 0.2, 0.2]]), cfg),
+        build_targets(torch.tensor([[0.0, 0.3, 0.7, 0.1, 0.15]]), cfg),
     ])
 
-    model = TinyYOLO(Config())
+    model = TinyYOLO(cfg)
     criterion = YoloLoss()
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
 

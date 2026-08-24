@@ -58,8 +58,12 @@ def evaluate(
 
 def main() -> None:
     device = DEVICE
-    train_loader = DataLoader(YoloDataset("train"), batch_size=BATCH_SIZE, shuffle=True, num_workers=2)
-    val_loader = DataLoader(YoloDataset("val"), batch_size=BATCH_SIZE, shuffle=False, num_workers=2)
+    train_loader = DataLoader(
+        YoloDataset("train", Config()), batch_size=BATCH_SIZE, shuffle=True, num_workers=2
+    )
+    val_loader = DataLoader(
+        YoloDataset("val", Config()), batch_size=BATCH_SIZE, shuffle=False, num_workers=2
+    )
 
     model = TinyYOLO(Config()).to(device)
     criterion = YoloLoss()
