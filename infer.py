@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-from config import CLASSES, DEVICE, IMG_SIZE, IOU_THRESHOLD, SCORE_THRESHOLD
+from config import CLASSES, DEVICE, IMG_SIZE, SCORE_THRESHOLD, Config
 from model.detector import TinyYOLO
 from yolo.nms import yolo_eval
 
@@ -29,7 +29,6 @@ def predict(
     model: TinyYOLO,
     image_path: str,
     score_threshold: float = SCORE_THRESHOLD,
-    iou_threshold: float = IOU_THRESHOLD,
 ) -> tuple[Image.Image, torch.Tensor, torch.Tensor, torch.Tensor]:
     pil = Image.open(image_path).convert("RGB")
     W, H = pil.width, pil.height
@@ -39,10 +38,7 @@ def predict(
     x = x.unsqueeze(0).to(DEVICE)
 
     pred = model(x)
-    scores, boxes, classes = yolo_eval(
-        pred, image_shape=(H, W),
-        score_threshold=score_threshold, iou_threshold=iou_threshold,
-    )
+    scores, boxes, classes = yolo_eval(pred, Config(), (H, W), score_threshold=score_threshold)
     return pil, scores.cpu(), boxes.cpu(), classes.cpu()
 
 
