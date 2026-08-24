@@ -48,9 +48,11 @@ def variant(hash_str: str) -> str:
     return "precise"
 
 
-def index_export(src: str, keep: str) -> dict[str, ExportItem]:
+def index_export(src: str, cfg: Config, keep: str) -> dict[str, ExportItem]:
     """Indexe l'export, en ne gardant qu'une variante. Cle = id de base."""
-    _check_labels_file(src)
+    if keep not in ("precise", "quantized", "all"):
+        raise ValueError(f"keep={keep!r} inconnu, attendu precise, quantized ou all")
+    _check_labels_file(src, cfg)
 
     items: dict[str, ExportItem] = {}
     unmatched = 0
@@ -75,12 +77,13 @@ def index_export(src: str, keep: str) -> dict[str, ExportItem]:
     return items
 
 
-def _check_labels_file(src: str) -> None:
+def _check_labels_file(src: str, cfg: Config) -> None:
     path = os.path.join(src, "_darknet.labels")
     if not os.path.exists(path):
         raise FileNotFoundError(f"_darknet.labels introuvable dans {src}")
-    found = tuple(open(path).read().split())
-    expected = Config().classes
+    with open(path) as f:
+        found = tuple(f.read().split())
+    expected = cfg.classes
     if found != expected:
         for k, (a, b) in enumerate(zip(found, expected)):
             if a != b:
@@ -170,7 +173,7 @@ def prepare(
     if mode not in ("copy", "symlink"):
         raise ValueError(f"mode={mode!r} inconnu, attendu copy ou symlink")
 
-    items = index_export(src, keep)
+    items = index_export(src, cfg, keep)
     if not items:
         raise ValueError(f"aucune image de variante {keep!r} trouvee dans {src}")
     assignment = split_ids(items, ratios, seed)
@@ -215,6 +218,10 @@ def _report(
     """Affiche la distribution des classes par split, en instances et en %."""
     counts = {split: [0] * cfg.c for split in SPLITS}
     for key, split in assignment.items():
+        # Meme garde que _classes_in : une image sans boite est un cas legitime
+        # (cf docstring de split_ids), pas une erreur a faire remonter ici.
+        if not os.path.exists(items[key].label):
+            continue
         with open(items[key].label) as f:
             for line in f:
                 if line.strip():

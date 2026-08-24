@@ -38,7 +38,7 @@ def test_variant_classifies_both_hash_families():
 
 def test_index_keeps_only_the_precise_variant(tmp_path):
     src = _make_export(tmp_path)
-    items = index_export(str(src), keep="precise")
+    items = index_export(str(src), Config(), keep="precise")
     assert len(items) == 60
     assert all("_jpg.rf.aBcD" in item.image for item in items.values())
 
@@ -47,12 +47,12 @@ def test_index_rejects_a_labels_file_that_drifted(tmp_path):
     src = _make_export(tmp_path)
     (src / "_darknet.labels").write_text("car\ntruck")
     with pytest.raises(ValueError, match="_darknet.labels"):
-        index_export(str(src), keep="precise")
+        index_export(str(src), Config(), keep="precise")
 
 
 def test_split_is_disjoint_and_respects_ratios(tmp_path):
     src = _make_export(tmp_path)
-    items = index_export(str(src), keep="precise")
+    items = index_export(str(src), Config(), keep="precise")
     assignment = split_ids(items, (0.70, 0.15, 0.15), seed=0)
 
     assert set(assignment) == set(items)
@@ -68,7 +68,7 @@ def test_split_is_disjoint_and_respects_ratios(tmp_path):
 def test_every_split_is_fed_even_with_tiny_strata(tmp_path):
     """Arrondir chaque strate isolement viderait le split test."""
     src = _make_export(tmp_path, n_ids=33)
-    items = index_export(str(src), keep="precise")
+    items = index_export(str(src), Config(), keep="precise")
     assignment = split_ids(items, (0.70, 0.15, 0.15), seed=0)
     for split in ("train", "val", "test"):
         assert sum(1 for v in assignment.values() if v == split) > 0
@@ -77,7 +77,7 @@ def test_every_split_is_fed_even_with_tiny_strata(tmp_path):
 def test_variant_all_keeps_both_copies_in_the_same_split(tmp_path):
     """Sinon les deux exports de la meme image fuient entre train et val."""
     src = _make_export(tmp_path, n_ids=40)
-    items = index_export(str(src), keep="all")
+    items = index_export(str(src), Config(), keep="all")
     assert len(items) == 80
 
     assignment = split_ids(items, (0.70, 0.15, 0.15), seed=0)
@@ -88,7 +88,7 @@ def test_variant_all_keeps_both_copies_in_the_same_split(tmp_path):
 
 
 def test_split_is_deterministic(tmp_path):
-    items = index_export(str(_make_export(tmp_path)), keep="precise")
+    items = index_export(str(_make_export(tmp_path)), Config(), keep="precise")
     assert split_ids(items, (0.7, 0.15, 0.15), 0) == split_ids(items, (0.7, 0.15, 0.15), 0)
     assert split_ids(items, (0.7, 0.15, 0.15), 0) != split_ids(items, (0.7, 0.15, 0.15), 1)
 
