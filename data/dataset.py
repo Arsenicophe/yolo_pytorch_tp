@@ -12,16 +12,14 @@ import glob
 import os
 import random
 
-import numpy as np
 import torch
 from PIL import Image, ImageEnhance
 from torch.utils.data import Dataset
 
 from config import Config
+from data import ROOT
 from yolo.boxes import wh_iou
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.join(HERE, "dataset")
+from yolo.viz import image_to_tensor
 
 
 def _load_labels(path: str) -> torch.Tensor:
@@ -152,6 +150,5 @@ class YoloDataset(Dataset):
                 image, labels, self.cfg, random.Random((self.cfg.seed, idx).__hash__())
             )
 
-        # np.array() copie -> tenseur inscriptible, evite le warning torch
-        tensor = torch.from_numpy(np.array(image)).permute(2, 0, 1).float() / 255.0
+        tensor = image_to_tensor(image)
         return tensor, build_targets(labels, self.cfg), labels

@@ -32,6 +32,8 @@ def test_frozen():
     ({"hflip": 1.5}, "hflip"),
     ({"classes": ("car", "car")}, "classes"),
     ({"classes": ()}, "classes"),
+    ({"eval_every": 0}, "eval_every"),
+    ({"log_images_every": 0}, "log_images_every"),
 ])
 def test_validation_rejects(kwargs, msg):
     with pytest.raises(ValueError, match=msg):

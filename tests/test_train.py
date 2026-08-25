@@ -86,7 +86,7 @@ def test_step_scheduler_survives_a_plateau_epoch_without_evaluation():
     scheduler, on_metric = build_scheduler(cfg, build_optimizer(TinyYOLO(cfg), cfg))
     lr_before = scheduler.optimizer.param_groups[0]["lr"]
 
-    step_scheduler(scheduler, on_metric, {})  # ne doit pas lever
+    step_scheduler(scheduler, on_metric, None)  # ne doit pas lever
 
     assert scheduler.optimizer.param_groups[0]["lr"] == pytest.approx(lr_before)
 
@@ -94,7 +94,7 @@ def test_step_scheduler_survives_a_plateau_epoch_without_evaluation():
 def test_step_scheduler_steps_a_plateau_scheduler_on_an_evaluation_epoch():
     cfg = Config(**SMALL, scheduler="plateau")
     scheduler, on_metric = build_scheduler(cfg, build_optimizer(TinyYOLO(cfg), cfg))
-    step_scheduler(scheduler, on_metric, {"mAP@0.5": 0.3})  # ne doit pas lever
+    step_scheduler(scheduler, on_metric, 0.3)  # ne doit pas lever
 
 
 def test_step_scheduler_steps_an_epoch_driven_scheduler_regardless_of_val():
@@ -102,7 +102,7 @@ def test_step_scheduler_steps_an_epoch_driven_scheduler_regardless_of_val():
     scheduler, on_metric = build_scheduler(cfg, build_optimizer(TinyYOLO(cfg), cfg))
     lr_before = scheduler.optimizer.param_groups[0]["lr"]
 
-    step_scheduler(scheduler, on_metric, {})
+    step_scheduler(scheduler, on_metric, None)
 
     assert scheduler.optimizer.param_groups[0]["lr"] != pytest.approx(lr_before)
 

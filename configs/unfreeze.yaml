@@ -1,5 +1,0 @@
-# Compare le backbone gele de bout en bout au degel de layer3/layer4.
-extends: base.yaml
-name: frozen_all
-unfreeze_epoch: null
-epochs: 30

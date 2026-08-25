@@ -34,11 +34,20 @@ class BackbonePretrained(nn.Module):
             "layer3": net.layer3,
             "layer4": net.layer4,
         }
+        # conv1/bn1/layer1/layer2 : en amont de layer3, jamais exposes via
+        # `layers=` (voir set_frozen), mais doivent aussi repasser en train()
+        # si tout le backbone est degele (layers=None)
+        self._base_blocks: list[nn.Module] = [net.conv1, net.bn1, net.layer1, net.layer2]
+        # noms des blocs ("base", "layer3", "layer4") actuellement entraines :
+        # poids degeles ET BatchNorm en mode train (suit les nouvelles donnees)
+        self._unfrozen: set[str] = set()
 
         self.frozen = freeze
         if freeze:
             for p in self.parameters():
                 p.requires_grad = False
+        else:
+            self._unfrozen = {"base", *self._named_blocks}
 
         # buffers (pas parametres) : suivent le .to(device) du modele
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
@@ -47,31 +56,52 @@ class BackbonePretrained(nn.Module):
     def set_frozen(self, frozen: bool, layers: Sequence[str] | None = None) -> None:
         """Gele ou degele le backbone ; `layers` restreint aux blocs nommes.
 
-        Repasse aussi les BatchNorm concernees en mode train : sans ca les poids
-        se degelent mais les statistiques restent figees sur celles d'ImageNet,
-        et le degel n'apporte presque rien.
+        Met aussi a jour quels blocs repassent en mode train BatchNorm (voir
+        train()) : un bloc gele reste fige sur ses statistiques existantes,
+        seul un bloc reellement entraine doit voir ses BatchNorm suivre les
+        nouvelles donnees.
         """
         if layers is None:
             targets: list[nn.Module] = [self]
+            names = {"base", *self._named_blocks}
         else:
             unknown = set(layers) - set(self._named_blocks)
             if unknown:
                 raise ValueError(f"couche(s) inconnue(s) : {sorted(unknown)}, "
                                  f"attendu parmi {sorted(self._named_blocks)}")
             targets = [self._named_blocks[name] for name in layers]
+            names = set(layers)
 
         for module in targets:
             for p in module.parameters():
                 p.requires_grad = not frozen
-            module.train(not frozen)
+
+        if frozen:
+            self._unfrozen -= names
+        else:
+            self._unfrozen |= names
 
         self.frozen = frozen and layers is None
+        self.train(self.training)  # reapplique immediatement l'etat BatchNorm correct
 
     def train(self, mode: bool = True) -> "BackbonePretrained":
         super().train(mode)
-        if self.frozen:
-            self.stem.eval()
-            self.layer4.eval()  # fige les stats de BatchNorm du backbone gele
+        if mode:
+            # Regle : la BatchNorm d'un bloc ne suit les nouvelles donnees que
+            # si CE bloc est entraine. Un bloc gele reste fige sur ses stats
+            # existantes meme s'il est en aval d'un bloc degele : layer3/layer4
+            # degeles ne changent rien a ce que voient conv1/bn1/layer1/layer2,
+            # qui sont en amont, pas en aval.
+            # (on remet chaque bloc en eval individuellement, plutot que via
+            # self.eval(), pour ne pas ecraser self.training qui doit rester True)
+            for block in (*self._base_blocks, *self._named_blocks.values()):
+                block.eval()
+            if "base" in self._unfrozen:
+                for block in self._base_blocks:
+                    block.train()
+            for name, block in self._named_blocks.items():
+                if name in self._unfrozen:
+                    block.train()
         return self
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

@@ -23,7 +23,7 @@ def test_perfect_detector_scores_one():
                      torch.tensor([0, 1]))],
     )
     out = metric.compute()
-    assert out["mAP@0.5"] == pytest.approx(1.0)
+    assert out[metric.map_key] == pytest.approx(1.0)
     assert out["AP/car"] == pytest.approx(1.0)
     assert out["n_gt/car"] == 1
 
@@ -86,7 +86,7 @@ def test_a_class_without_ground_truth_is_excluded_from_the_mean():
     out = metric.compute()
     assert out["n_gt/truck"] == 0
     assert np.isnan(out["AP/truck"])
-    assert out["mAP@0.5"] == pytest.approx(1.0)  # moyenne sur car seulement
+    assert out[metric.map_key] == pytest.approx(1.0)  # moyenne sur car seulement
 
 
 def test_average_precision_on_a_hand_computed_case():
@@ -113,6 +113,6 @@ def test_empty_predictions_give_zero_not_a_crash():
 
 
 def test_labels_to_ground_truth_converts_to_corners():
-    gt = labels_to_ground_truth(torch.tensor([[1.0, 0.5, 0.5, 0.2, 0.4]]), CFG)
+    gt = labels_to_ground_truth(torch.tensor([[1.0, 0.5, 0.5, 0.2, 0.4]]))
     assert gt.classes.tolist() == [1]
     assert torch.allclose(gt.boxes, torch.tensor([[0.4, 0.3, 0.6, 0.7]]), atol=1e-6)

@@ -38,7 +38,9 @@ resnet18 pré-entraîné ImageNet (`model/backbone.py::BackbonePretrained`), gel
 par défaut (`freeze_backbone: true` dans `configs/base.yaml`) : seule la tête de
 détection apprend (transfer learning classique). Converge vite, bons résultats
 sur Colab gratuit. Un dégel partiel (`layer3`/`layer4`, LR réduit) démarre à
-`unfreeze_epoch` — voir `configs/unfreeze.yaml` pour un exemple.
+`unfreeze_epoch` (`configs/base.yaml`, `unfreeze_epoch: 3`) ; `configs/frozen.yaml`
+est le bras de comparaison qui garde le backbone gelé de bout en bout
+(`unfreeze_epoch: null`), toutes choses égales par ailleurs.
 
 **Passthrough / reorg (comme YOLOv2).** Le backbone renvoie deux cartes : `fine`
 (2S×2S×256, ÷16) et `coarse` (S×S×512, ÷32). La tête compresse `fine` en 1×1
@@ -164,8 +166,13 @@ checkpoint.
 ## Tester sur une image
 
 ```bash
-python infer.py --image chemin.jpg --ckpt runs/base_seed0/best.pt
+python infer.py --image chemin.jpg --ckpt runs/base_seed0/best.pt \
+    --config runs/base_seed0/config.yaml
 ```
+
+Le config du run (`runs/<name>_seed<seed>/config.yaml`), pas `configs/base.yaml` :
+c'est le config resolu qui a produit ce checkpoint, celui garanti de matcher
+ses anchors — rien ne verifie qu'un autre config le fait aussi.
 
 ## Reproductibilité
 

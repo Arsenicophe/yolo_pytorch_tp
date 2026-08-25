@@ -43,12 +43,19 @@ def test_unfreeze_puts_batchnorm_back_in_train_mode():
 
     bb.set_frozen(False, layers=("layer3", "layer4"))
     bb.train()
+    assert bb.stem[6].training  # layer3, degele
     assert bb.layer4.training
-    # stem repasse en train lui aussi : les activations en amont ont change, donc
-    # ses BatchNorm doivent suivre la nouvelle distribution plutot que rester sur
-    # celles d'ImageNet. Ses poids restent geles via requires_grad, ce que verifie
-    # test_unfreeze_only_touches_the_named_layers.
-    assert bb.stem.training
+    # bn1 (stem[1]) est en amont de layer3 : ses activations en entree n'ont pas
+    # change, donc sa BatchNorm doit rester figee sur les stats ImageNet plutot
+    # que suivre la nouvelle distribution. Regle : la BN d'un bloc ne suit les
+    # donnees que si CE bloc est lui-meme entraine, pas parce qu'il est en amont
+    # d'un bloc qui l'est.
+    bn1 = bb.stem[1]
+    assert not bn1.training
+    running_mean_before = bn1.running_mean.clone()
+    for _ in range(3):
+        bb(torch.randn(1, 3, 64, 64))
+    assert torch.equal(bn1.running_mean, running_mean_before)
 
 
 def test_backbone_shapes_follow_the_image_size():

@@ -15,19 +15,21 @@ import random
 
 import numpy as np
 import torch
+from PIL import Image
 from torch.optim.lr_scheduler import (LambdaLR, LinearLR, ReduceLROnPlateau,
                                       SequentialLR, StepLR)
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from config import Config
+from data import SPLITS
 from data.dataset import YoloDataset, yolo_collate
 from engine.metrics import (MeanAveragePrecision, labels_to_ground_truth,
-                            predictions_to_detections)
+                            map_key, predictions_to_detections)
 from engine.tracking import Tracker
-from infer import draw
 from model.detector import TinyYOLO
 from yolo.loss import YoloLoss
+from yolo.viz import draw, image_to_tensor
 
 TERMS = ("total", "coord", "obj", "noobj", "class")
 
@@ -124,17 +126,17 @@ def build_scheduler(
     return SequentialLR(optimizer, [warmup, main], milestones=[cfg.warmup_epochs]), False
 
 
-def step_scheduler(scheduler: object, on_metric: bool, val: dict[str, float]) -> None:
+def step_scheduler(scheduler: object, on_metric: bool, score: float | None) -> None:
     """Avance le scheduler d'une epoch, sans planter sur une epoch sans evaluation.
 
-    `val` est {} sur les epochs qui ne tombent pas sur `eval_every` : un scheduler
-    pilote par metrique (plateau) n'a alors rien a consommer et doit rester
-    immobile, jamais retomber sur `.step()` sans argument (ReduceLROnPlateau
-    l'exige et leve sinon).
+    `score` est None sur les epochs qui ne tombent pas sur `eval_every` : un
+    scheduler pilote par metrique (plateau) n'a alors rien a consommer et doit
+    rester immobile, jamais retomber sur `.step()` sans argument
+    (ReduceLROnPlateau l'exige et leve sinon).
     """
     if on_metric:
-        if val:
-            scheduler.step(val["mAP@0.5"])
+        if score is not None:
+            scheduler.step(score)
     else:
         scheduler.step()
 
@@ -217,7 +219,7 @@ def evaluate(
             sums[key] += value * weight
 
         metric.update(predictions_to_detections(pred.cpu(), cfg),
-                      [labels_to_ground_truth(l, cfg) for l in labels])
+                      [labels_to_ground_truth(l) for l in labels])
 
         seen += weight
         if max_images is not None and seen >= max_images:
@@ -227,9 +229,8 @@ def evaluate(
 
 
 def _sample_images(model: TinyYOLO, loader: DataLoader, cfg: Config, n: int = 8) -> torch.Tensor:
-    """Grille d'images de val avec les boites predites, pour l'onglet IMAGES."""
-    from PIL import Image
-
+    """Dessine les boites predites sur n images de val, une par tag `add_image`
+    (pas une grille unique), pour l'onglet IMAGES."""
     model.eval()
     images, _, _ = next(iter(loader))
     images = images[:n]
@@ -244,7 +245,7 @@ def _sample_images(model: TinyYOLO, loader: DataLoader, cfg: Config, n: int = 8)
         keep = detections.scores >= cfg.score_threshold
         pil = draw(pil, detections.scores[keep], detections.boxes[keep] * scale,
                    detections.classes[keep], cfg)
-        drawn.append(torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).float() / 255)
+        drawn.append(image_to_tensor(pil))
     return torch.stack(drawn)
 
 
@@ -258,10 +259,12 @@ def main() -> None:
 
     cfg = Config.from_yaml(args.config, args.override)
     seed_everything(cfg.seed)
+    key = map_key(cfg.map_iou)  # ex. "mAP@0.5" ; derive du seuil, jamais fige
 
-    train_loader = build_loader("train", cfg, shuffle=True)
-    val_loader = build_loader("val", cfg, shuffle=False)
-    test_loader = build_loader("test", cfg, shuffle=False)
+    train_split, val_split, test_split = SPLITS
+    train_loader = build_loader(train_split, cfg, shuffle=True)
+    val_loader = build_loader(val_split, cfg, shuffle=False)
+    test_loader = build_loader(test_split, cfg, shuffle=False)
 
     model = TinyYOLO(cfg).to(cfg.device)
     criterion = YoloLoss(cfg)
@@ -284,14 +287,14 @@ def main() -> None:
                 val = evaluate(model, val_loader, criterion, cfg, cfg.eval_max_images)
                 scalars.update({f"loss/val/{k}": val[k] for k in TERMS})
                 scalars.update({f"metrics/{k}": val[k]
-                                for k in ("mAP@0.5", "precision", "recall")})
+                                for k in (key, "precision", "recall")})
                 scalars.update({k: v for k, v in val.items() if k.startswith("AP/")})
 
                 print(f"epoch {epoch:3d} | train {train['total']:.4f} "
-                      f"| val {val['total']:.4f} | mAP {val['mAP@0.5']:.4f} "
+                      f"| val {val['total']:.4f} | mAP {val[key]:.4f} "
                       f"| recall {val['recall']:.4f}")
 
-                score = val["mAP@0.5"]
+                score = val[key]
                 ckpt_path = os.path.join(tracker.run_dir, "best.pt")
                 save, best_map = checkpoint_decision(score, best_map, ckpt_path)
                 if save:
@@ -305,12 +308,12 @@ def main() -> None:
                 print(f"epoch {epoch:3d} | train {train['total']:.4f}")
 
             if epoch % cfg.log_images_every == 0:
-                tracker.log_images(epoch, "val", _sample_images(model, val_loader, cfg))
+                tracker.log_images(epoch, val_split, _sample_images(model, val_loader, cfg))
 
             tracker.log_scalars(epoch, scalars)
 
             if scheduler is not None:
-                step_scheduler(scheduler, on_metric, val)
+                step_scheduler(scheduler, on_metric, val.get(key))
 
         # Le split test n'est touche qu'ici, une seule fois, avec le meilleur modele.
         model.load_state_dict(
@@ -318,7 +321,7 @@ def main() -> None:
                        map_location=cfg.device)["model"]
         )
         test = evaluate(model, test_loader, criterion, cfg, max_images=None)
-        print(f"\ntest | mAP {test['mAP@0.5']:.4f} | precision {test['precision']:.4f} "
+        print(f"\ntest | mAP {test[key]:.4f} | precision {test['precision']:.4f} "
               f"| recall {test['recall']:.4f}")
         for name in cfg.classes:
             print(f"  AP/{name:24s} {test[f'AP/{name}']:.4f}  "

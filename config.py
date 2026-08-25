@@ -134,6 +134,12 @@ class Config:
                 raise ValueError(f"{field_name}={value} hors de [0, 1]")
         if self.color_jitter < 0:
             raise ValueError(f"color_jitter={self.color_jitter} negatif")
+        if self.eval_every <= 0:
+            raise ValueError(f"eval_every={self.eval_every} doit etre strictement positif")
+        if self.log_images_every <= 0:
+            raise ValueError(
+                f"log_images_every={self.log_images_every} doit etre strictement positif"
+            )
 
     @property
     def c(self) -> int:

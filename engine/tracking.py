@@ -5,6 +5,7 @@
         config.yaml             le config resolu, pour rejouer le run
         metrics.csv             une ligne par epoch, lisible sans TensorBoard
         best.pt                 checkpoint, ecrit par engine/train.py
+        test_metrics.json       metriques du split test, ecrit par engine/train.py
 
 La redondance CSV / TensorBoard est voulue : le CSV s'ouvre dans pandas, se met
 dans un rapport et se lit sur une machine sans TensorBoard.

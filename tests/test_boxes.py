@@ -33,7 +33,6 @@ def test_wh_iou():
     out = wh_iou(torch.tensor([[2.0, 2.0]]), torch.tensor([[2.0, 2.0], [1.0, 1.0]]))
     assert torch.allclose(out[0, 0], torch.tensor(1.0), atol=1e-6)
     assert torch.allclose(out[0, 1], torch.tensor(0.25), atol=1e-6)
-    print("nice")
 
 
 def test_box_iou_broadcasts_leading_dims():

@@ -23,6 +23,16 @@ from yolo.boxes import box_iou, xywh_to_corners
 from yolo.nms import yolo_eval
 
 
+def map_key(iou_threshold: float) -> str:
+    """Cle de sortie pour la mAP a un seuil IoU donne, ex. 'mAP@0.5' ou 'mAP@0.75'.
+
+    Derivee du seuil plutot que fixe : `map_iou` est overridable via
+    `--override map_iou=0.75`, et un run a ce seuil ne doit pas se retrouver
+    etiquete "mAP@0.5" dans TensorBoard/metrics.csv/HPARAMS.
+    """
+    return f"mAP@{iou_threshold:g}"
+
+
 class Detections(NamedTuple):
     boxes: torch.Tensor    # (n, 4) coins, coordonnees normalisees
     scores: torch.Tensor   # (n,)
@@ -89,6 +99,7 @@ class MeanAveragePrecision:
     def __init__(self, cfg: Config, iou_threshold: float | None = None) -> None:
         self.cfg = cfg
         self.iou_threshold = cfg.map_iou if iou_threshold is None else iou_threshold
+        self.map_key = map_key(self.iou_threshold)
         self._scores: list[list[float]] = [[] for _ in range(cfg.c)]
         self._tp: list[list[int]] = [[] for _ in range(cfg.c)]
         self._n_gt = [0] * cfg.c
@@ -127,17 +138,17 @@ class MeanAveragePrecision:
                 aps.append(ap)
 
             above = scores >= self.cfg.score_threshold
-            total_tp += int(tp[above].sum()) if len(tp) else 0
+            total_tp += int(tp[above].sum())
             total_pred += int(above.sum())
             total_gt += self._n_gt[cls]
 
-        out["mAP@0.5"] = float(np.mean(aps)) if aps else float("nan")
+        out[self.map_key] = float(np.mean(aps)) if aps else float("nan")
         out["precision"] = total_tp / total_pred if total_pred else 0.0
         out["recall"] = total_tp / total_gt if total_gt else 0.0
         return out
 
 
-def labels_to_ground_truth(labels: torch.Tensor, cfg: Config) -> GroundTruth:
+def labels_to_ground_truth(labels: torch.Tensor) -> GroundTruth:
     """Labels YOLO bruts (n, 5) -> boites coins normalisees + classes."""
     if labels.numel() == 0:
         return GroundTruth(torch.zeros(0, 4), torch.zeros(0, dtype=torch.long))

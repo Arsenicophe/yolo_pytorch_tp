@@ -25,10 +25,7 @@ from collections import defaultdict
 from typing import NamedTuple
 
 from config import Config
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.join(HERE, "dataset")
-SPLITS = ("train", "val", "test")
+from data import ROOT, SPLITS
 
 STEM_PATTERN = re.compile(r"^(?P<id>.+)_jpg\.rf\.(?P<hash>[0-9A-Za-z]+)$")
 
@@ -202,7 +199,8 @@ def prepare(
             place(os.path.abspath(item.label),
                   os.path.join(root, "labels", split, stem + ".txt"))
         else:
-            open(os.path.join(root, "labels", split, stem + ".txt"), "w").close()
+            with open(os.path.join(root, "labels", split, stem + ".txt"), "w"):
+                pass  # image sans boite : fichier de labels vide, juste sa presence compte
 
     manifest = {
         "variant": keep, "mode": mode, "seed": seed, "ratios": list(ratios),
@@ -231,7 +229,7 @@ def _report(
                     counts[split][int(line.split()[0])] += 1
 
     sizes = {s: sum(1 for v in assignment.values() if v == s) for s in SPLITS}
-    print(f"[split] images : " + "  ".join(f"{s} {sizes[s]}" for s in SPLITS))
+    print("[split] images : " + "  ".join(f"{s} {sizes[s]}" for s in SPLITS))
     header = "  ".join(f"{s:>16}" for s in SPLITS)
     print(f"{'classe':24s} {header}")
     for k, name in enumerate(cfg.classes):
