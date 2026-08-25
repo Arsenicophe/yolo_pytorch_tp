@@ -32,6 +32,20 @@ pytest -q
 | `engine/tracking.py` | Suivi d'une expérience : TensorBoard + `metrics.csv` + `config.yaml` |
 | `scripts/kmeans_anchors.py` | k-means IoU sur le dataset → anchors |
 
+## Backbone
+
+resnet18 pré-entraîné ImageNet (`model/backbone.py::BackbonePretrained`), gelé
+par défaut (`freeze_backbone: true` dans `configs/base.yaml`) : seule la tête de
+détection apprend (transfer learning classique). Converge vite, bons résultats
+sur Colab gratuit. Un dégel partiel (`layer3`/`layer4`, LR réduit) démarre à
+`unfreeze_epoch` — voir `configs/unfreeze.yaml` pour un exemple.
+
+**Passthrough / reorg (comme YOLOv2).** Le backbone renvoie deux cartes : `fine`
+(2S×2S×256, ÷16) et `coarse` (S×S×512, ÷32). La tête compresse `fine` en 1×1
+(→64), la replie via `reorg` (`space_to_depth`, sans perte), la concatène avec
+`coarse`, puis applique `neck` + `head`. Ça réinjecte du détail fin dans la
+grille finale → meilleures détections des petits objets.
+
 ## Conventions
 
 - **Image** : carrée `IMG_SIZE=512` — c'est la taille native de l'export, donc
@@ -47,21 +61,23 @@ pytest -q
   - `confiance = σ(obj)`, `proba classe = softmax(cls)` (classes mutuellement exclusives)
   - `score = confiance · proba_classe` ; la classe prédite est l'`argmax` sur les `C` classes
 
-## Backbone
-
-resnet18 pré-entraîné ImageNet (`model/backbone.py::BackbonePretrained`), gelé
-par défaut (`freeze_backbone: true` dans `configs/base.yaml`) : seule la tête de
-détection apprend (transfer learning classique). Converge vite, bons résultats
-sur Colab gratuit. Un dégel partiel (`layer3`/`layer4`, LR réduit) démarre à
-`unfreeze_epoch` — voir `configs/unfreeze.yaml` pour un exemple.
-
-**Passthrough / reorg (comme YOLOv2).** Le backbone renvoie deux cartes : `fine`
-(2S×2S×256, ÷16) et `coarse` (S×S×512, ÷32). La tête compresse `fine` en 1×1
-(→64), la replie via `reorg` (`space_to_depth`, sans perte), la concatène avec
-`coarse`, puis applique `neck` + `head`. Ça réinjecte du détail fin dans la
-grille finale → meilleures détections des petits objets.
-
 ## Données
+
+Avant la première commande : télécharger soi-même l'export Roboflow
+« Self Driving Car » (format **YOLO Darknet / YOLO v3**) et le décompresser
+pour obtenir l'arborescence suivante :
+
+```
+data/Self Driving Car/export/
+    _darknet.labels
+    <id>_jpg.rf.<hash>.jpg
+    <id>_jpg.rf.<hash>.txt
+```
+
+`_darknet.labels` doit lister exactement les 11 classes de `configs/base.yaml`,
+dans le même ordre : `prepare_selfdriving` refuse de s'exécuter sinon, en
+nommant la première différence rencontrée. Cette vérification existe parce
+que le projet a déjà subi une dérive silencieuse de la liste des classes.
 
 Le dataset est l'export Roboflow « Self Driving Car » (15 000 images 512×512,
 97 942 boîtes, format YOLO Darknet).
@@ -164,8 +180,13 @@ runs comparables.
 ## Limites connues
 
 - **Détection mono-échelle.** Une seule grille `S=16`. Les objets dont le
-  centre tombe dans la même cellule se disputent les 5 anchors ; au-delà,
-  les boîtes sont perdues (44 sur 97 942 avec le repli d'anchor).
+  centre tombe dans la même cellule se disputent les 5 anchors. La règle
+  naïve (un seul objet par couple cellule+anchor, le reste silencieusement
+  ignoré) perdait 15 497 des 97 942 boîtes — 15,8 %, dont 29 % de tous les
+  piétons. Le repli sur le prochain anchor libre par IoU largeur/hauteur
+  décroissante ramène ce chiffre à 44. Ces anchors perdus n'étaient pas
+  neutres : ils étaient aussi comptés dans le masque `noobj`, donc le réseau
+  était activement entraîné à ne pas voir ces objets.
 - **`trafficLight-YellowLeft`** compte 14 instances : son AP n'est pas
   interprétable.
 - **Deux simplifications par rapport à YOLOv2** subsistent : la loss de
