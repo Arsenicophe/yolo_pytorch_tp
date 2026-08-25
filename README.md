@@ -1,13 +1,13 @@
 # Mini-YOLO en PyTorch — détection multi-classes (scène routière)
 
 Détecteur d'objets **YOLOv2-lite** implémenté en PyTorch : une seule échelle de
-grille `S×S`, `B` anchors par cellule, `C` classes de scène routière (voiture
-autonome). Par défaut `C = 8` : `person, bicycle, car, motorcycle, bus, truck,
-traffic_light, stop_sign`. Assez léger pour s'entraîner sur Colab gratuit.
+grille `S=16`, `B=5` anchors par cellule, `C=11` classes issues du dataset
+Roboflow **« Self Driving Car »** (voiture, piéton, cycliste, camion, feux de
+signalisation par couleur/direction). Backbone **resnet18 pré-entraîné**
+ImageNet, gelé par défaut. Assez léger pour s'entraîner sur Colab gratuit.
 
-> Changer de classes = éditer `CLASSES` dans `config.py` ; tout le reste du
-> code s'adapte via `C = len(CLASSES)`, et `data/download_data.py` filtre/mappe
-> automatiquement les classes gardées.
+> Changer de classes = éditer `classes` dans `configs/base.yaml` ; tout le
+> reste du code s'adapte via `cfg.c = len(cfg.classes)`.
 
 ## Installation
 
@@ -25,12 +25,19 @@ pytest -q
 | `yolo/nms.py`     | Filtrage par score + Non-Max Suppression + `yolo_eval` |
 | `yolo/loss.py`    | Perte YOLO : localisation + objectness + classification |
 | `data/dataset.py` | Lecture images/labels + encodage de la cible sur la grille |
+| `data/prepare_selfdriving.py` | Split physique train/val/test depuis l'export Roboflow |
 | `model/backbone.py`, `model/detector.py` | resnet18 pré-entraîné + tête avec passthrough |
-| `engine/train.py` | Boucle d'entraînement (forward → loss → backward → step) |
+| `engine/train.py`  | Boucle d'entraînement (forward → loss → backward → step) |
+| `engine/metrics.py` | AP par classe (protocole VOC) et mAP |
+| `engine/tracking.py` | Suivi d'une expérience : TensorBoard + `metrics.csv` + `config.yaml` |
+| `scripts/kmeans_anchors.py` | k-means IoU sur le dataset → anchors |
 
 ## Conventions
 
-- **Image** : carrée `IMG_SIZE=608`, normalisée dans `[0, 1]`.
+- **Image** : carrée `IMG_SIZE=512` — c'est la taille native de l'export, donc
+  aucun rééchantillonnage (contrairement à une résolution plus petite, qui
+  sous-échantillonnerait, ou plus grande, qui sur-échantillonnerait).
+  Normalisée dans `[0, 1]`.
 - **Boîte normalisée** : `(cx, cy, w, h)` dans `[0, 1]` (relatif à l'image entière).
 - **Boîte "coins"** : `(x1, y1, x2, y2)`.
 - **Sortie du modèle** : tenseur `(N, B*(5+C), S, S)`, reshape en `(N, S, S, B, 5+C)`.
@@ -43,9 +50,10 @@ pytest -q
 ## Backbone
 
 resnet18 pré-entraîné ImageNet (`model/backbone.py::BackbonePretrained`), gelé
-par défaut (`FREEZE_BACKBONE = True` dans `config.py`) : seule la tête de
+par défaut (`freeze_backbone: true` dans `configs/base.yaml`) : seule la tête de
 détection apprend (transfer learning classique). Converge vite, bons résultats
-sur Colab gratuit.
+sur Colab gratuit. Un dégel partiel (`layer3`/`layer4`, LR réduit) démarre à
+`unfreeze_epoch` — voir `configs/unfreeze.yaml` pour un exemple.
 
 **Passthrough / reorg (comme YOLOv2).** Le backbone renvoie deux cartes : `fine`
 (2S×2S×256, ÷16) et `coarse` (S×S×512, ÷32). La tête compresse `fine` en 1×1
@@ -55,36 +63,31 @@ grille finale → meilleures détections des petits objets.
 
 ## Données
 
-`data/download_data.py` propose deux sources :
+Le dataset est l'export Roboflow « Self Driving Car » (15 000 images 512×512,
+97 942 boîtes, format YOLO Darknet).
 
-- `--source synthetic` (par défaut, **hors-ligne**) : images synthétiques où
-  chaque classe a sa couleur/forme, labels YOLO exacts. Idéal pour valider la
-  pipeline avant de brûler du temps GPU.
-- `--source bdd` (**recommandé pour de bons résultats**) : BDD100K (Berkeley
-  DeepDrive), vraies scènes de conduite (dashcam 1280×720, jour/nuit).
-  Téléchargé via **kagglehub** (dataset Kaggle `solesensei/solesensei_bdd100k`,
-  ~10 Go, mis en cache), puis converti en **sous-ensemble stratifié
-  proportionnel** : les images sont groupées par combinaison de classes
-  présentes et échantillonnées au prorata → la distribution du subset reflète
-  celle du set complet, sans biais d'ordre. Tirage reproductible (`--seed`,
-  défaut 0). Par défaut **8 000 train / 2 000 val**. `data/dataset/` est purgé
-  avant conversion.
+L'export contient **deux variantes du même dataset**, distinguables par le
+format du hash dans `<id>_jpg.rf.<hash>.jpg` : `precise` (base62, 15 000
+images, coordonnées à pleine précision) et `quantized` (32 hex minuscules,
+14 800 images, coordonnées arrondies sur la grille 512×512). Seule `precise`
+est utilisée — l'autre n'apporte aucune scène nouvelle.
 
 ```bash
-python -m data.download_data --source synthetic --n 400          # validation rapide
+python -m data.prepare_selfdriving --src "data/Self Driving Car/export"
+# -> data/dataset/{images,labels}/{train,val,test}  =  10 500 / 2 250 / 2 250
 
-python - <<'PY'                                                  # telecharger BDD100K
-import kagglehub
-print(kagglehub.dataset_download("solesensei/solesensei_bdd100k"))
-PY
-python -m data.download_data --source bdd --bdd-dir <chemin_kagglehub>   # 8k/2k stratifie
+# une fois le split verifie, liberer ~600 Mo :
+python -m data.prepare_selfdriving --purge-quantized --src "data/Self Driving Car/export"
 ```
 
-**Mapping des classes BDD** : `rider` → `person`, `bike`/`motor` →
-`bicycle`/`motorcycle` ; `traffic sign` est ignoré (BDD ne distingue pas les
-stops), donc `stop_sign` n'est pas appris avec cette source. Attention au
-déséquilibre naturel : ~65 % des instances sont des voitures (l'échantillonnage
-proportionnel le préserve, par choix).
+Le split est stratifié par combinaison de classes présentes et groupé par id
+de base, donc sans fuite entre splits. Il est rejouable : `split_manifest.json`
+enregistre l'assignation, la graine et les comptages.
+
+**Déséquilibre à connaître** : `car` représente 65,8 % des boîtes,
+`pedestrian` 11,0 %, et `trafficLight-YellowLeft` n'en compte que 14 au total
+(soit ~2 en val). L'AP de cette classe est du bruit statistique, pas une
+mesure — c'est pourquoi `n_gt/<classe>` est reporté à côté de chaque AP.
 
 Format YOLO produit dans `data/dataset/` :
 
@@ -92,13 +95,85 @@ Format YOLO produit dans `data/dataset/` :
 data/dataset/
   images/train/*.jpg        labels/train/*.txt   # "<classe> cx cy w h" normalisés, un objet par ligne
   images/val/*.jpg          labels/val/*.txt
+  images/test/*.jpg         labels/test/*.txt
 ```
 
-## Entraîner + tester
+## Anchors
+
+Les anchors livrées avec le TP (YOLOv2-VOC) ne collent pas à ce dataset : 88 %
+des boîtes tombaient sur un seul anchor (avg IoU 0,356). Un k-means à distance
+IoU, mesuré sur les 97 942 boîtes, monte à 0,606 — le niveau du papier YOLOv2 —
+et rend les 5 anchors réellement utiles. Les anchors sont un hyperparamètre,
+pas un artefact régénéré en silence à chaque run : le script affiche le
+résultat, à recopier dans le YAML.
 
 ```bash
-python -m engine.train                 # entraîne, sauve model/checkpoints/best.pt
-python infer.py --image chemin.jpg     # détecte et dessine les boîtes
+python -m scripts.kmeans_anchors --src "data/Self Driving Car/export"
 ```
 
-Sur Colab, ouvre `notebooks/01_train_colab.ipynb` (setup + download + train + visualisation).
+## Expériences
+
+Une expérience = un fichier YAML. `configs/base.yaml` porte toutes les
+valeurs par défaut ; les autres n'écrivent que leurs différences.
+
+```bash
+python -m engine.train --config configs/base.yaml
+python -m engine.train --config configs/base.yaml --override name=lr3e4 lr=3e-4 epochs=30
+```
+
+Chaque run écrit dans `runs/<name>_seed<seed>/` : `config.yaml` (rejouable),
+`metrics.csv`, `best.pt`, `test_metrics.json` et les événements TensorBoard.
+Le dossier refuse d'être écrasé sans `--force`.
+
+```bash
+tensorboard --logdir runs
+```
+
+- **SCALARS** : la loss décomposée en `coord`/`obj`/`noobj`/`class`, la mAP,
+  l'AP par classe, le LR. Si `noobj` écrase les trois autres termes, ça se
+  voit ici.
+- **IMAGES** : des images de val avec les boîtes prédites, toutes les
+  `log_images_every` epochs.
+- **HPARAMS** : une ligne par run, triable par mAP finale. C'est le tableau
+  de comparaison des expériences.
+
+Le checkpoint est sélectionné sur la **mAP**, pas sur la val loss : avec
+1 280 anchors par image dont la quasi-totalité sont vides, la val loss est
+dominée par le terme `noobj` (99,7 % de la loss à l'initialisation) et peut
+baisser pendant que rien n'est détecté.
+
+Le split **test** n'est évalué qu'une fois, à la fin, avec le meilleur
+checkpoint.
+
+## Tester sur une image
+
+```bash
+python infer.py --image chemin.jpg --ckpt runs/base_seed0/best.pt
+```
+
+## Reproductibilité
+
+`cfg.seed` sème `random`, `numpy`, `torch` et les workers du DataLoader : sans
+ça, deux runs diffèrent par l'initialisation de la tête et l'ordre des
+batches, et un écart de mAP entre deux hyperparamètres serait inattribuable.
+Le non-déterminisme cuDNN résiduel reste : deux runs identiques peuvent
+différer de quelques millièmes de mAP. L'augmentation est déterministe par
+index d'image, donc identique à chaque epoch — c'est le prix délibéré de
+runs comparables.
+
+## Limites connues
+
+- **Détection mono-échelle.** Une seule grille `S=16`. Les objets dont le
+  centre tombe dans la même cellule se disputent les 5 anchors ; au-delà,
+  les boîtes sont perdues (44 sur 97 942 avec le repli d'anchor).
+- **`trafficLight-YellowLeft`** compte 14 instances : son AP n'est pas
+  interprétable.
+- **Deux simplifications par rapport à YOLOv2** subsistent : la loss de
+  coordonnées régresse `sqrt(w)`/`sqrt(h)` façon YOLOv1 plutôt que `tw`/`th`
+  directement, et la normalisation de la loss se fait par image et non par
+  objet.
+
+## Sur Colab
+
+Ouvrir `notebooks/01_train_colab.ipynb` (installation + tests + données +
+entraînement + comparaison d'expériences + visualisation).
