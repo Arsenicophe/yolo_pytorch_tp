@@ -154,12 +154,16 @@ class Config:
             raise ValueError(f"cle(s) de config inconnue(s) : {sorted(unknown)}")
         return cls(**raw)
 
-    def to_yaml(self, path: str | Path) -> None:
+    def to_dict(self) -> dict[str, Any]:
+        """Config serialisable, embarque dans le checkpoint."""
         data = asdict(self)
         data["anchors"] = [list(a) for a in self.anchors]
         data["classes"] = list(self.classes)
         data["unfreeze_layers"] = list(self.unfreeze_layers)
-        Path(path).write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+        return data
+
+    def to_yaml(self, path: str | Path) -> None:
+        Path(path).write_text(yaml.safe_dump(self.to_dict(), sort_keys=False, allow_unicode=True))
 
 
 def _read_with_extends(path: Path, seen: tuple[Path, ...] = ()) -> dict[str, Any]:
