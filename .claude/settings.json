@@ -6,7 +6,9 @@
       "Bash(md5 -q data/dataset/labels/train/*.txt)",
       "Bash(md5 -q)",
       "Bash(mv __TRACKED_VAR__/ds_backup data/dataset)",
-      "Bash(python3 -)"
+      "Bash(python3 -)",
+      "Bash(/Users/benaidaraarsenemekondion/miniconda3/envs/monenvironement/bin/python -m pytest -q tests/test_loss.py tests/test_overfit.py)",
+      "Bash(/Users/benaidaraarsenemekondion/miniconda3/envs/monenvironement/bin/python -m data.download_data --source synthetic --n 60)"
     ]
   }
 }

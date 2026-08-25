@@ -1,53 +1,55 @@
 """Detecteur : backbone (fine + coarse) + tete YOLO avec PASSTHROUGH.
 
-Le backbone renvoie deux cartes ; la tete rebranche la carte fine dans la couche
-finale via un reorg (space_to_depth), comme YOLOv2, pour mieux voir les petits objets.
-Sortie brute : (N, B*(5+C), S, S). Pas d'activation finale ici (voir decode/loss).
+La tete rebranche la carte fine dans la couche finale via un reorg
+(space-to-depth), comme YOLOv2, pour mieux voir les petits objets.
+Sortie brute : (N, B*(5+C), S, S). Pas d'activation finale (voir decode/loss).
 """
 
 import torch
 import torch.nn as nn
 
-from config import B, C, BACKBONE, FREEZE_BACKBONE
-from model.backbone import Backbone, BackbonePretrained, ConvBlock
+from config import Config
+from model.backbone import BackbonePretrained
 
 
-def reorg(x, stride=2):
+class ConvBlock(nn.Module):
+    """Conv k×k -> BatchNorm -> LeakyReLU(0.1). `kernel_size=1` pour un 1×1."""
+
+    def __init__(self, in_ch: int, out_ch: int, kernel_size: int = 3) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(in_ch, out_ch, kernel_size,
+                              padding=kernel_size // 2, bias=False)
+        self.bn = nn.BatchNorm2d(out_ch)
+        self.act = nn.LeakyReLU(0.1, inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act(self.bn(self.conv(x)))
+
+
+def reorg(x: torch.Tensor, stride: int = 2) -> torch.Tensor:
     """space_to_depth : (N, C, H, W) -> (N, C*stride^2, H/stride, W/stride).
 
-    Regroupe chaque bloc `stride x stride` de pixels dans la dimension des CANAUX.
-    Rearrangement SANS perte : aucune valeur n'est jetee, seulement deplacee.
-    Ex. (N, 64, 26, 26) --reorg(2)--> (N, 256, 13, 13).
+    Regroupe chaque bloc `stride x stride` de pixels dans la dimension des
+    canaux. Rearrangement sans perte : aucune valeur n'est jetee.
     """
-    N, C, H, W = x.shape
-    x = x.view(N, C, H // stride, stride, W // stride, stride)
+    n, c, h, w = x.shape
+    x = x.view(n, c, h // stride, stride, w // stride, stride)
     x = x.permute(0, 1, 3, 5, 2, 4).contiguous()
-    x = x.view(N, C * stride * stride, H // stride, W // stride) 
-    return x
-
-
-def build_backbone():
-    """Choisit le backbone selon config.BACKBONE. Fourni (transfer learning inclus)."""
-    if BACKBONE == "pretrained":
-        return BackbonePretrained(freeze=FREEZE_BACKBONE)
-    return Backbone()
+    return x.view(n, c * stride * stride, h // stride, w // stride)
 
 
 class TinyYOLO(nn.Module):
-    def __init__(self, backbone=None):
+    def __init__(self, cfg: Config, backbone: nn.Module | None = None) -> None:
         super().__init__()
-        self.backbone = backbone if backbone is not None else build_backbone()
+        self.cfg = cfg
+        self.backbone = backbone or BackbonePretrained(freeze=cfg.freeze_backbone)
         # Le backbone renvoie fine (256 canaux) et coarse (512 canaux).
-        
         self.reduce = ConvBlock(256, 64, kernel_size=1)  # compresse la carte fine
-        self.neck   = ConvBlock(512 + 64 * 4, 512)       # reorg(64) -> 256 ; +512 coarse = 768
-        self.head   = nn.Conv2d(512, B * (5 + C), kernel_size=1)
+        self.neck = ConvBlock(768, 512)  # reorg(64) -> 256 ; +512 coarse = 768
+        self.head = nn.Conv2d(512, cfg.b * (5 + cfg.c), kernel_size=1)
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x : (N, 3, IMG_SIZE, IMG_SIZE) -> (N, B*(5+C), S, S)."""
         fine, coarse = self.backbone(x)
-        f = self.reduce(fine)              # (N, 64, 26, 26)
-        f = reorg(f, 2)                     # (N, 256, 13, 13)
-        x = torch.cat([f, coarse], dim=1)  # (N, 768, 13, 13)
-        x = self.neck(x)
-        return self.head(x)
+        merged = torch.cat([reorg(self.reduce(fine), stride=2), coarse], dim=1)
+        return self.head(self.neck(merged))

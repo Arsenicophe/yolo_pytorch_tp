@@ -1,0 +1,6 @@
+# Bras "gele" de la comparaison : backbone gele de bout en bout, a comparer a
+# configs/base.yaml qui degele layer3/layer4 a partir de unfreeze_epoch=3.
+# Seul unfreeze_epoch differe de base.yaml, pour une comparaison controlee.
+extends: base.yaml
+name: frozen_all
+unfreeze_epoch: null
