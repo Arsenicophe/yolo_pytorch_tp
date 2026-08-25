@@ -9,13 +9,14 @@ val loss, qui peut baisser pendant que le modele ne detecte rien.
 
 import argparse
 import json
+import math
 import os
 import random
 
 import numpy as np
 import torch
-from torch.optim.lr_scheduler import (CosineAnnealingLR, LinearLR,
-                                      ReduceLROnPlateau, SequentialLR, StepLR)
+from torch.optim.lr_scheduler import (LambdaLR, LinearLR, ReduceLROnPlateau,
+                                      SequentialLR, StepLR)
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -98,8 +99,21 @@ def build_scheduler(
     if cfg.scheduler == "step":
         main = StepLR(optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
     else:
-        main = CosineAnnealingLR(optimizer, eta_min=cfg.lr_min,
-                                 T_max=max(cfg.epochs - cfg.warmup_epochs, 1))
+        t_max = max(cfg.epochs - cfg.warmup_epochs, 1)
+        floor = cfg.lr_min / cfg.lr  # lr_min exprime en fraction du LR de tete
+
+        def cosine(epoch: int) -> float:
+            """Facteur multiplicatif : preserve le ratio entre groupes de LR.
+
+            CosineAnnealingLR interpole vers un eta_min scalaire PARTAGE par tous les
+            groupes, ce qui ferait deriver le rapport backbone/tete vers 1 au fil du
+            schedule. Un facteur multiplicatif s'applique a chaque initial_lr et garde
+            le rapport constant.
+            """
+            progress = min(epoch / max(t_max, 1), 1.0)
+            return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+        main = LambdaLR(optimizer, lr_lambda=cosine)
 
     if cfg.warmup_epochs <= 0:
         return main, False
@@ -108,6 +122,35 @@ def build_scheduler(
     # l'optimum degenere "ne rien predire".
     warmup = LinearLR(optimizer, start_factor=0.1, total_iters=cfg.warmup_epochs)
     return SequentialLR(optimizer, [warmup, main], milestones=[cfg.warmup_epochs]), False
+
+
+def step_scheduler(scheduler: object, on_metric: bool, val: dict[str, float]) -> None:
+    """Avance le scheduler d'une epoch, sans planter sur une epoch sans evaluation.
+
+    `val` est {} sur les epochs qui ne tombent pas sur `eval_every` : un scheduler
+    pilote par metrique (plateau) n'a alors rien a consommer et doit rester
+    immobile, jamais retomber sur `.step()` sans argument (ReduceLROnPlateau
+    l'exige et leve sinon).
+    """
+    if on_metric:
+        if val:
+            scheduler.step(val["mAP@0.5"])
+    else:
+        scheduler.step()
+
+
+def checkpoint_decision(score: float, best_map: float, ckpt_path: str) -> tuple[bool, float]:
+    """Decide s'il faut sauver `best.pt` et quel `best_map` retenir ensuite.
+
+    `score` (mAP) peut valoir nan quand aucune classe n'a de ground truth dans la
+    tranche evaluee (`eval_max_images` petit) ; `nan > best_map` est toujours
+    faux, donc ignorer ce cas laisserait potentiellement `best.pt` absent, et le
+    rechargement final de `main()` leverait FileNotFoundError. Le premier
+    checkpoint est donc ecrit inconditionnellement si aucun n'existe encore.
+    """
+    improved = not math.isnan(score) and score > best_map
+    save = improved or not os.path.exists(ckpt_path)
+    return save, (score if improved else best_map)
 
 
 def maybe_unfreeze(model: TinyYOLO, cfg: Config, epoch: int) -> bool:
@@ -183,7 +226,7 @@ def evaluate(
     return {**{k: v / seen for k, v in sums.items()}, **metric.compute()}
 
 
-def _sample_images(model: TinyYOLO, loader: DataLoader, cfg: Config, n: int = 8):
+def _sample_images(model: TinyYOLO, loader: DataLoader, cfg: Config, n: int = 8) -> torch.Tensor:
     """Grille d'images de val avec les boites predites, pour l'onglet IMAGES."""
     from PIL import Image
 
@@ -233,7 +276,7 @@ def main() -> None:
 
             train = train_one_epoch(model, train_loader, criterion, optimizer, cfg)
             scalars = {f"loss/train/{k}": v for k, v in train.items()}
-            scalars["lr"] = optimizer.param_groups[0]["lr"]
+            scalars.update({f"lr/{g['name']}": g["lr"] for g in optimizer.param_groups})
 
             is_last = epoch == cfg.epochs
             val: dict[str, float] = {}
@@ -248,14 +291,16 @@ def main() -> None:
                       f"| val {val['total']:.4f} | mAP {val['mAP@0.5']:.4f} "
                       f"| recall {val['recall']:.4f}")
 
-                if val["mAP@0.5"] > best_map:
-                    best_map = val["mAP@0.5"]
+                score = val["mAP@0.5"]
+                ckpt_path = os.path.join(tracker.run_dir, "best.pt")
+                save, best_map = checkpoint_decision(score, best_map, ckpt_path)
+                if save:
                     torch.save(
                         {"model": model.state_dict(), "epoch": epoch,
                          "metrics": val, "config": cfg.to_dict()},
-                        os.path.join(tracker.run_dir, "best.pt"),
+                        ckpt_path,
                     )
-                    print(f"            -> checkpoint sauve (mAP {best_map:.4f})")
+                    print(f"            -> checkpoint sauve (mAP {score:.4f})")
             else:
                 print(f"epoch {epoch:3d} | train {train['total']:.4f}")
 
@@ -265,7 +310,7 @@ def main() -> None:
             tracker.log_scalars(epoch, scalars)
 
             if scheduler is not None:
-                scheduler.step(val["mAP@0.5"]) if on_metric and val else scheduler.step()
+                step_scheduler(scheduler, on_metric, val)
 
         # Le split test n'est touche qu'ici, une seule fois, avec le meilleur modele.
         model.load_state_dict(
